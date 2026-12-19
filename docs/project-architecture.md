@@ -224,8 +224,9 @@ to the renderer's built-in authentication catalog.
 
 The native backend owns custom definition validation, isolated launch snapshots, process ownership, and tombstones retained for history. The renderer refreshes the dynamic catalog atomically after a definition changes, while existing sessions preserve their recorded runtime identity and launch fingerprint.
 
-All built-in and custom runtimes share one ACP v1 actor, including session
-startup, authentication transport, notifications, permissions, and cancellation.
+The bundled Codex adapter uses ACP v2 for sessions and signals turn completion
+through an idle state update. The native backend shares event handling, permissions
+and history with the ACP v1 connections used by other providers and custom binaries.
 Provider-specific launch arguments, credentials, capabilities, and continuation
 policies remain in the runtime integration. Grok uses advertised session config
 options for model selection, or delegates it to the CLI when none are exposed;

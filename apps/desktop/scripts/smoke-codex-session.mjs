@@ -1,0 +1,109 @@
+import assert from "node:assert/strict";
+import os from "node:os";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { SidecarClient } from "./smoke-electron-ai-runtime.mjs";
+import { startResponsesMock } from "./smoke-packaged-sidecar.mjs";
+
+const marker = "neverwrite_native_codex_test";
+const mock = await startResponsesMock({
+    marker,
+    expectImage: false,
+    expectedToolOutput: (output) => output.includes(marker),
+});
+const root = await fs.mkdtemp(path.join(os.tmpdir(), "neverwrite-codex-v2-"));
+const vaultPath = path.join(root, "workspace");
+const home = path.join(root, "codex");
+let client;
+try {
+    await fs.mkdir(vaultPath);
+    await fs.mkdir(home);
+    await fs.writeFile(
+        path.join(home, "config.toml"),
+        `model = "test-gpt-5.1-codex"
+model_provider = "smoke"
+[features.code_mode]
+enabled = true
+[model_providers.smoke]
+name = "smoke"
+base_url = "${mock.baseUrl}"
+env_key = "NEVERWRITE_PACKAGING_SMOKE_API_KEY"
+wire_api = "responses"
+`,
+    );
+    client = new SidecarClient(
+        process.env.NEVERWRITE_NATIVE_BACKEND_PATH ??
+            path.resolve(
+                import.meta.dirname,
+                "../../../target/debug/neverwrite-native-backend" +
+                    (process.platform === "win32" ? ".exe" : ""),
+            ),
+        root,
+        {
+            CODEX_HOME: home,
+            CODEX_PATH: "",
+            NEVERWRITE_CODEX_ACP_BIN: "",
+            OPENAI_API_KEY: "",
+            CODEX_API_KEY: "",
+            NEVERWRITE_PACKAGING_SMOKE_API_KEY: "neverwrite-packaging-smoke",
+        },
+    );
+    await client.invoke("start_open_vault", { path: vaultPath });
+    const session = await client.invoke("ai_create_session", {
+        input: { runtime_id: "codex-acp", additional_roots: null },
+        vaultPath,
+    });
+    assert.equal(session.model_id, "test-gpt-5.1-codex");
+    const cursor = client.eventCursor();
+    await client.invoke("ai_send_message", {
+        sessionId: session.session_id,
+        content: "Run code mode",
+        attachments: [],
+    });
+    const result = await client.waitEventAfter(
+        cursor,
+        (e) =>
+            e.eventName === "ai://session-error" ||
+            (e.eventName === "ai://message-completed" &&
+                e.payload.turn_complete),
+        "Codex idle",
+        20000,
+    );
+    assert.equal(
+        result.eventName,
+        "ai://message-completed",
+        JSON.stringify(result),
+    );
+    await client.waitEventAfter(
+        cursor,
+        (e) =>
+            e.eventName === "ai://message-delta" &&
+            e.payload.delta.includes(marker),
+        "Codex result",
+    );
+    assert.equal(mock.requests.length, 2);
+    const args = {
+        input: {
+            runtime_id: "codex-acp",
+            session_id: session.session_id,
+            additional_roots: null,
+        },
+        vaultPath,
+    };
+    const fork = await client.invoke("ai_fork_runtime_session", args);
+    assert.notEqual(fork.session_id, session.session_id);
+    assert.equal(fork.model_id, session.model_id);
+    await client.invoke("ai_delete_runtime_session", {
+        sessionId: session.session_id,
+    });
+    const resumed = await client.invoke("ai_resume_runtime_session", args);
+    assert.equal(resumed.session_id, session.session_id);
+    assert.equal(resumed.model_id, session.model_id);
+    console.log(
+        "Codex native session completed a tool turn and returned to idle.",
+    );
+} finally {
+    client?.dispose();
+    await mock.close();
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 5 });
+}

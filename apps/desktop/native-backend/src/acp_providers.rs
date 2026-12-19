@@ -197,7 +197,7 @@ mod tests {
             "agentCapabilities": { "providers": {} }
         }))
         .expect("provider capability should deserialize");
-        let unsupported = InitializeResponse::new(ProtocolVersion::LATEST);
+        let unsupported = InitializeResponse::new(ProtocolVersion::V1);
 
         assert!(supports_providers(&supported));
         assert!(!supports_providers(&unsupported));
@@ -350,7 +350,7 @@ mod tests {
 
     #[test]
     fn capability_builder_exposes_provider_support() {
-        let response = InitializeResponse::new(ProtocolVersion::LATEST)
+        let response = InitializeResponse::new(ProtocolVersion::V1)
             .agent_capabilities(AgentCapabilities::new().providers(ProvidersCapabilities::new()));
 
         assert!(supports_providers(&response));

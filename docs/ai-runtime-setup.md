@@ -26,10 +26,10 @@ and terminal-auth routing helpers are in
 | `opencode-acp` | `opencode acp` | No. Must be available from PATH or a configured binary override. | OpenCode terminal login |
 | `pi-acp` | Bundled `pi-acp` adapter launching the user's `pi` CLI | Yes. Staged as a prepared npm runtime plus embedded Node; the Pi CLI is not bundled. | Managed externally by Pi |
 
-All built-in and custom runtimes use the native backend's shared ACP actor and
-ACP wire protocol v1. There is no separate Grok protocol implementation or
-vendored legacy ACP SDK. The backend uses `agent-client-protocol` 5.9.0 with
-schema 1.25.0; these SDK package versions are not the wire protocol version.
+The bundled Codex adapter uses ACP v2 for sessions. Authentication setup and
+other providers, including custom executables, use ACP v1. The backend uses
+`agent-client-protocol` 5.9.0 with schema 1.25.0. The Codex model and session
+history determine the multi-agent engine independently of the ACP version.
 
 Model, mode, and reasoning selectors use advertised ACP `configOptions` and
 `session/set_config_option`. Grok's old `models` and `_meta.modelState` fields

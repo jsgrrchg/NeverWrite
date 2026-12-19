@@ -1,0 +1,572 @@
+//! The packaged Codex adapter uses ACP v2. Keep its wire types at this boundary
+//! and share the application's permission, history and transcript projections.
+use super::*;
+use agent_client_protocol::{
+    v2::{self, schema as wire},
+    Error, Result as AcpResult,
+};
+type Connection = v2::ConnectionTo<Agent>;
+
+pub(super) fn is_packaged(args: &[String]) -> bool {
+    matches!(args, [entry] if Path::new(entry).ends_with("dist/index.js"))
+}
+
+fn decode<T: serde::de::DeserializeOwned>(value: Value) -> AcpResult<T> {
+    serde_json::from_value(value)
+        .map_err(|_| Error::invalid_params().data("Unexpected Codex ACP payload"))
+}
+
+fn config_options(mut options: Value) -> AcpResult<Vec<SessionConfigOption>> {
+    if let Some(items) = options.as_array_mut() {
+        for item in items {
+            item["id"] = item["configId"].take();
+            if let Some(options) = item["options"].as_array_mut() {
+                for group in options {
+                    if group.get("groupId").is_some() {
+                        group["group"] = group["groupId"].take();
+                    }
+                }
+            }
+        }
+    }
+    decode(options)
+}
+
+fn normalize_tool(tool: &mut Value) {
+    let Some(content) = tool.get_mut("content").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let mut blocks = Vec::new();
+    let mut locations = Vec::new();
+    for block in content.drain(..) {
+        if block["type"] != "diff" {
+            blocks.push(block);
+            continue;
+        }
+        let Some(changes) = block["changes"].as_array() else {
+            continue;
+        };
+        for change in changes {
+            if let Some(path) = change["path"].as_str() {
+                locations.push(json!({"path":path}));
+            }
+        }
+        // The packaged adapter emits one file per patch. Never attribute a
+        // multi-file or missing patch to a single file.
+        let [op] = changes.as_slice() else { continue };
+        let path = &op["path"];
+        let Some(text) = block["patch"]["text"].as_str() else {
+            continue;
+        };
+        if block["patch"]["format"] != "git_patch" || !path.is_string() {
+            continue;
+        }
+        let moved = op["operation"] == "move" && op["oldPath"].is_string();
+        if moved
+            && text.lines().any(|line| line == "similarity index 100%")
+            && !text.contains(
+                "
+@@",
+            )
+        {
+            blocks.push(json!({"type":"diff","path":path,"oldText":"","newText":"",
+                "_meta":{"kind":"update","neverwritePreviousPath":op["oldPath"]}}));
+            continue;
+        }
+        let Ok(patch) = diffy::Patch::from_str(text) else {
+            continue;
+        };
+        if patch.hunks().is_empty()
+            && !text
+                .lines()
+                .any(|line| matches!(line, "new file mode 100644" | "deleted file mode 100644"))
+        {
+            continue;
+        }
+        let mut old = String::new();
+        let mut new = String::new();
+        let mut hunks = vec![];
+        for hunk in patch.hunks() {
+            let mut lines = vec![];
+            for line in hunk.lines() {
+                let (kind, text) = match line {
+                    diffy::Line::Context(text) => {
+                        old.push_str(text);
+                        new.push_str(text);
+                        ("context", text)
+                    }
+                    diffy::Line::Delete(text) => {
+                        old.push_str(text);
+                        ("remove", text)
+                    }
+                    diffy::Line::Insert(text) => {
+                        new.push_str(text);
+                        ("add", text)
+                    }
+                };
+                lines.push(json!({"type":kind,"text":text.trim_end_matches('\n')}));
+            }
+            hunks.push(json!({"old_start":hunk.old_range().start(),"old_count":hunk.old_range().len(),
+                "new_start":hunk.new_range().start(),"new_count":hunk.new_range().len(),"lines":lines}));
+            if op["operation"] == "modify" || moved {
+                blocks.push(
+                    json!({"type":"diff","path":path,"oldText":old,"newText":new,
+                    "_meta":{"kind":"update","neverwritePreviousPath":op["oldPath"],"neverwriteHunks":hunks}}),
+                );
+                old.clear();
+                new.clear();
+                hunks.clear();
+            }
+        }
+        match op["operation"].as_str() {
+            Some("add") => blocks.push(json!({"type":"diff","path":path,"newText":new})),
+            Some("delete") => {
+                blocks.push(json!({"type":"diff","path":path,"oldText":old,"newText":""}))
+            }
+            _ => {}
+        }
+    }
+    *content = blocks;
+    if !locations.is_empty() {
+        if !tool["locations"].is_array() {
+            tool["locations"] = json!([]);
+        }
+        if let Some(existing) = tool["locations"].as_array_mut() {
+            for location in locations {
+                if !existing.iter().any(|item| item["path"] == location["path"]) {
+                    existing.push(location);
+                }
+            }
+        }
+    }
+}
+
+fn permission(request: wire::RequestPermissionRequest) -> AcpResult<RequestPermissionRequest> {
+    let mut req = json!(request);
+    let mut tool = req["subject"]["toolCall"].take();
+    if tool["toolCallId"].is_null() {
+        return Err(Error::invalid_params());
+    }
+    tool["title"] = req["title"].take();
+    normalize_tool(&mut tool);
+    req["toolCall"] = tool;
+    decode(req)
+}
+
+#[derive(Default)]
+struct Turns {
+    // v2 acknowledges insertion before the turn ends. Only idle ends a turn.
+    pending: Mutex<HashMap<String, String>>,
+    replayed: Mutex<HashSet<String>>,
+}
+
+impl Turns {
+    fn finish(&self, client: &NativeAcpClient, id: &str) {
+        let message = self.pending.lock().unwrap().remove(id);
+        if let Some(message) = message {
+            client.end_thinking(id);
+            client.end_user_message(id);
+            client.complete_assistant_turn(id, &message);
+        }
+    }
+
+    async fn notify(
+        &self,
+        client: &NativeAcpClient,
+        notification: wire::UpdateSessionNotification,
+    ) -> AcpResult<()> {
+        let mut payload = json!(notification);
+        let id = notification.session_id.0.to_string();
+        let update = &mut payload["update"];
+        if update["sessionUpdate"] == "replay_complete" {
+            self.replayed.lock().unwrap().insert(id);
+            return Ok(());
+        }
+        if client
+            .suppress_replayed_session_events
+            .load(Ordering::Relaxed)
+            && !self.replayed.lock().unwrap().contains(&id)
+        {
+            return Ok(());
+        }
+        match update["sessionUpdate"].as_str() {
+            Some("state_update") => {
+                if update["state"] == "idle" {
+                    self.finish(client, &id);
+                }
+                return Ok(());
+            }
+            Some("config_option_update") => {
+                let options = config_options(update["configOptions"].take())?;
+                update["configOptions"] = json!(options);
+            }
+            Some("plan_update") if update["plan"]["entries"].is_array() => {
+                *update = json!({"sessionUpdate":"plan","entries":update["plan"]["entries"]});
+            }
+            Some("tool_call_update") => normalize_tool(update),
+            Some(
+                "available_commands_update"
+                | "agent_message_chunk"
+                | "agent_thought_chunk"
+                | "user_message_chunk"
+                | "session_info_update"
+                | "usage_update"
+                | "subagent_update"
+                | "session_message"
+                | "session_message_chunk",
+            ) => {}
+            _ => return Ok(()),
+        }
+        client.session_notification(decode(payload)?).await
+    }
+}
+
+async fn set_option(
+    cx: &Connection,
+    session_id: String,
+    id: String,
+    value: String,
+) -> AcpResult<Vec<SessionConfigOption>> {
+    let request = wire::SetSessionConfigOptionRequest::new(session_id, id, value.as_str());
+    let result = cx.send_request(request).block_task().await?;
+    config_options(json!(result.config_options))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run(
+    transport: impl agent_client_protocol::ConnectTo<Client>,
+    spec: AcpProcessSpec,
+    mode: AcpSessionStartMode,
+    client: NativeAcpClient,
+    commands: &mut tokio::sync::mpsc::UnboundedReceiver<AcpCommand>,
+    created: mpsc::Sender<Result<AiSession, AcpSessionStartError>>,
+    capabilities: Arc<Mutex<AcpPromptCapabilities>>,
+    ready: Arc<AtomicBool>,
+    active: Arc<Mutex<Option<String>>>,
+    mut child: tokio::process::Child,
+) -> AcpResult<()> {
+    let turns = Arc::new(Turns::default());
+    let builder =
+        Client
+            .v2()
+            .name("neverwrite")
+            .on_receive_request(
+                {
+                    let c = client.clone();
+                    async move |req: wire::RequestPermissionRequest, responder, cx: Connection| {
+                        let c = c.clone();
+                        cx.spawn(async move {
+                            let result = match permission(req) {
+                                Ok(request) => c.request_permission(request).await.and_then(|r| {
+                                    decode::<wire::RequestPermissionResponse>(json!(r))
+                                }),
+                                Err(error) => Err(error),
+                            };
+                            responder.respond_with_result(result)?;
+                            Ok(())
+                        })?;
+                        Ok(())
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                {
+                    let c = client.clone();
+                    async move |req: wire::CreateElicitationRequest, responder, cx: Connection| {
+                        let c = c.clone();
+                        cx.spawn(async move {
+                            let result = match decode(json!(req)) {
+                                Ok(request) => c.create_elicitation(request).await.and_then(|r| {
+                                    decode::<wire::CreateElicitationResponse>(json!(r))
+                                }),
+                                Err(error) => Err(error),
+                            };
+                            responder.respond_with_result(result)?;
+                            Ok(())
+                        })?;
+                        Ok(())
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_notification(
+                {
+                    let c = client.clone();
+                    async move |n: wire::CompleteElicitationNotification, _cx: Connection| {
+                        c.complete_elicitation(decode(json!(n))?).await
+                    }
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .on_receive_notification(
+                {
+                    let c = client.clone();
+                    let turns = turns.clone();
+                    async move |n: wire::UpdateSessionNotification, _cx: Connection| {
+                        turns.notify(&c, n).await
+                    }
+                },
+                agent_client_protocol::on_receive_notification!(),
+            );
+    let main = async move |cx: Connection| -> AcpResult<()> {
+        let init = wire::InitializeRequest::new(
+            ProtocolVersion::V2,
+            wire::Implementation::new("neverwrite", env!("CARGO_PKG_VERSION")),
+        )
+        .capabilities(decode::<wire::ClientCapabilities>(
+            json!({"elicitation":{"form":{},"url":{}}}),
+        )?);
+        let v2::InitializeOutcome::Initialized(initialized) =
+            cx.send_initialize(init).block_task().await?
+        else {
+            return Err(Error::invalid_params().data("Packaged Codex requires ACP v2"));
+        };
+        let caps = json!(initialized.capabilities);
+        let prompt = &caps["session"]["prompt"];
+        remember_prompt_capabilities(
+            &capabilities,
+            AcpPromptCapabilities {
+                image: prompt["image"].is_object(),
+                embedded_context: prompt["embeddedContext"].is_object(),
+            },
+        );
+        if matches!(
+            spec.auth_method.as_deref(),
+            Some("openai-api-key" | "codex-api-key")
+        ) {
+            cx.send_request(wire::LoginAuthRequest::new("api-key"))
+                .block_task()
+                .await?;
+        }
+        let mut params = json!({"cwd":acp_session_wire_cwd(CODEX_RUNTIME_ID,&spec.cwd),
+            "additionalDirectories":additional_wire_paths(CODEX_RUNTIME_ID,mode.additional_directories()),"mcpServers":[]});
+        let (id, options, available) = match &mode {
+            AcpSessionStartMode::New { .. } => {
+                let result = cx
+                    .send_request(decode::<wire::NewSessionRequest>(params)?)
+                    .block_task()
+                    .await?;
+                (
+                    result.session_id.0.to_string(),
+                    result.config_options,
+                    result.available_commands,
+                )
+            }
+            AcpSessionStartMode::Fork { session_id, .. } => {
+                params["sessionId"] = json!(session_id);
+                let result = cx
+                    .send_request(decode::<wire::ForkSessionRequest>(params)?)
+                    .block_task()
+                    .await?;
+                (
+                    result.session_id.0.to_string(),
+                    result.config_options,
+                    result.available_commands,
+                )
+            }
+            AcpSessionStartMode::Resume { session_id, .. }
+            | AcpSessionStartMode::Load { session_id, .. } => {
+                params["sessionId"] = json!(session_id);
+                if matches!(mode, AcpSessionStartMode::Load { .. }) {
+                    params["replayFrom"] = json!({"type":"start"});
+                }
+                let result = cx
+                    .send_request(decode::<wire::ResumeSessionRequest>(params)?)
+                    .block_task()
+                    .await?;
+                (
+                    session_id.clone(),
+                    result.config_options,
+                    result.available_commands,
+                )
+            }
+        };
+        client
+            .suppress_replayed_session_events
+            .store(false, Ordering::Relaxed);
+        let mut session = session_from_acp_response(
+            CODEX_RUNTIME_ID,
+            id.clone(),
+            None,
+            Some(config_options(json!(options))?),
+        );
+        session.additional_roots = additional_roots_to_strings(mode.additional_directories());
+        client
+            .tool_diffs
+            .register_session_cwd(&id, spec.cwd.clone());
+        *active.lock().unwrap() = Some(id.clone());
+        ready.store(true, Ordering::Relaxed);
+        client.emit(
+            AI_RUNTIME_CONNECTION_EVENT,
+            AiRuntimeConnectionPayload {
+                runtime_id: spec.runtime_id.clone(),
+                session_id: None,
+                status: "ready".into(),
+                message: None,
+            },
+        );
+        let _ = created.send(Ok(session));
+        if let Ok(update) = decode(json!({"availableCommands":available})) {
+            client.emit(
+                AI_AVAILABLE_COMMANDS_UPDATED_EVENT,
+                map_available_commands_update(&id, update),
+            );
+        }
+        loop {
+            let command = tokio::select! {
+                cmd=commands.recv()=>cmd,
+                _=child.wait()=>return Err(Error::internal_error().data("Codex ACP disconnected")),
+            };
+            match command {
+                Some(AcpCommand::Prompt {
+                    session_id,
+                    prompt,
+                    response_tx,
+                }) => {
+                    let blocks = decode(json!(prompt))?;
+                    if turns.pending.lock().unwrap().contains_key(&session_id) {
+                        let _ = response_tx.send(Err("A Codex turn is already active".into()));
+                        continue;
+                    }
+                    let message = client.begin_message(&session_id);
+                    turns
+                        .pending
+                        .lock()
+                        .unwrap()
+                        .insert(session_id.clone(), message);
+                    let req = wire::PromptRequest::new(session_id.clone(), blocks);
+                    let turns = turns.clone();
+                    let c = client.clone();
+                    let connection = cx.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) = connection.send_request(req).block_task().await {
+                            turns.finish(&c, &session_id);
+                            c.emit(
+                                AI_SESSION_ERROR_EVENT,
+                                AiSessionErrorPayload {
+                                    session_id: Some(session_id),
+                                    message: error.to_string(),
+                                },
+                            );
+                        }
+                    });
+                    let _ = response_tx.send(Ok(()));
+                }
+                Some(AcpCommand::SetMode {
+                    session_id,
+                    mode_id,
+                    response_tx,
+                }) => {
+                    let _ = response_tx.send(
+                        set_option(&cx, session_id, "mode".into(), mode_id)
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| e.to_string()),
+                    );
+                }
+                Some(AcpCommand::SetConfigOption {
+                    session_id,
+                    option_id,
+                    value,
+                    response_tx,
+                }) => {
+                    let _ = response_tx.send(
+                        set_option(&cx, session_id, option_id, value)
+                            .await
+                            .map_err(|e| e.to_string()),
+                    );
+                }
+                Some(AcpCommand::Cancel {
+                    session_id,
+                    response_tx,
+                }) => {
+                    let _ = response_tx.send(
+                        cx.send_notification(wire::CancelSessionNotification::new(session_id))
+                            .map_err(|e| e.to_string()),
+                    );
+                }
+                Some(AcpCommand::RespondPermission {
+                    request_id,
+                    option_id,
+                    response_tx,
+                }) => {
+                    let _ = response_tx.send(resolve_permission_waiter(
+                        &client.permission_waiters,
+                        &request_id,
+                        option_id,
+                    ));
+                }
+                Some(AcpCommand::Shutdown { response_tx }) => {
+                    let _ = response_tx.send(shutdown_acp_child(&mut child).await);
+                    return Ok(());
+                }
+                None => {
+                    let _ = shutdown_acp_child(&mut child).await;
+                    return Ok(());
+                }
+            }
+        }
+    };
+    builder.connect_with(transport, main).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v2_grouped_model_options_preserve_choices() {
+        let options = config_options(json!([{
+            "configId":"model","type":"select","name":"Model","currentValue":"gpt",
+            "options":[{"groupId":"openai","name":"OpenAI","options":[{"value":"gpt","name":"GPT"}]}]
+        }])).unwrap();
+        let value = json!(options);
+        assert_eq!(value[0]["id"], "model");
+        assert_eq!(value[0]["options"][0]["group"], "openai");
+    }
+
+    #[test]
+    fn permission_preserves_session_tool_and_choices() {
+        let request = decode(json!({
+            "sessionId":"child", "title":"Run command?",
+            "subject":{"type":"tool_call","toolCall":{"toolCallId":"shell"}},
+            "options":[{"optionId":"deny","kind":"reject_once","name":"Reject"}]
+        }))
+        .unwrap();
+        let mapped = json!(permission(request).unwrap());
+        assert_eq!(mapped["sessionId"], "child");
+        assert_eq!(mapped["toolCall"]["toolCallId"], "shell");
+        assert_eq!(mapped["toolCall"]["title"], "Run command?");
+        assert_eq!(mapped["options"][0]["optionId"], "deny");
+    }
+
+    #[test]
+    fn moved_file_requires_a_full_snapshot_and_preserves_both_hunks() {
+        let mut tool = json!({"toolCallId":"edit","title":"Move","status":"completed","content":[{
+            "type":"diff","changes":[{"operation":"move","oldPath":"old.md","path":"new.md"}],
+            "patch":{"format":"git_patch","text":"diff --git old.md new.md\nrename from old.md\nrename to new.md\n--- old.md\n+++ new.md\n@@ -2 +2 @@\n-b\n+B\n@@ -4 +4 @@\n-d\n+D\n"}
+        }]});
+        normalize_tool(&mut tool);
+        let call = decode(tool).unwrap();
+        let diffs = ToolDiffState::default();
+        let missing = diffs.normalized_diffs_for_tool_call("s", &call);
+        assert_eq!(missing.len(), 2);
+        assert!(missing.iter().all(|d| !d.reversible));
+        diffs.register_file_baseline("s", "old.md", "a\nb\nc\nd\ne\n".into());
+        let full = diffs.normalized_diffs_for_tool_call("s", &call);
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0].kind, "move");
+        assert!(full[0].reversible);
+        assert_eq!(full[0].new_text.as_deref(), Some("a\nB\nc\nD\ne\n"));
+        assert_eq!(full[0].hunks.as_ref().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn omitted_patch_keeps_location_without_inventing_file_contents() {
+        let mut tool = json!({"content":[{"type":"diff","changes":[{"operation":"modify","path":"large.md"}]}]});
+        normalize_tool(&mut tool);
+        assert_eq!(tool["locations"][0]["path"], "large.md");
+        assert_eq!(tool["content"], json!([]));
+    }
+}

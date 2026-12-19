@@ -137,7 +137,14 @@ impl ToolDiffState {
                     continue;
                 }
                 let fragments: Vec<_> = diffs.iter().filter(|d| d.path == path).collect();
-                let before = self.get_file_baseline(session_id, &path);
+                let previous = fragments[0].previous_path.as_deref();
+                if fragments
+                    .iter()
+                    .any(|f| f.previous_path.as_deref() != previous || f.reversible)
+                {
+                    continue;
+                }
+                let before = self.get_file_baseline(session_id, previous.unwrap_or(&path));
                 let after = cwd.as_ref().and_then(|root| {
                     if tool_call.status != ToolCallStatus::Completed {
                         return None;
@@ -151,7 +158,15 @@ impl ToolDiffState {
                     }
                     fs::read_to_string(file).ok()
                 });
-                let snapshot = if let Some(before) = before {
+                let pure_move = previous.is_some()
+                    && fragments.len() == 1
+                    && fragments[0].old_text.as_deref() == Some("")
+                    && fragments[0].new_text.as_deref() == Some("");
+                let snapshot = if pure_move {
+                    after
+                        .filter(|disk| before.as_ref().is_none_or(|old| disk == old))
+                        .map(|disk| (disk.clone(), disk))
+                } else if let Some(before) = before {
                     apply_fragments(&before, &fragments, false)
                         .filter(|expected| after.as_ref().is_none_or(|disk| disk == expected))
                         .map(|new| (before, new))
@@ -162,6 +177,13 @@ impl ToolDiffState {
                 };
                 if let Some((old, new)) = snapshot {
                     let mut full = fragments[0].clone();
+                    let hunks: Vec<_> = fragments
+                        .iter()
+                        .filter_map(|f| f.hunks.as_ref())
+                        .flatten()
+                        .cloned()
+                        .collect();
+                    full.hunks = (!hunks.is_empty()).then_some(hunks);
                     full.old_text = Some(old);
                     full.new_text = Some(new);
                     full.reversible = true;
@@ -1142,11 +1164,11 @@ fn classify_diff_kind(
     raw_input: Option<&serde_json::Value>,
     previous_path: Option<&String>,
 ) -> &'static str {
-    if is_update_fragment(diff) {
-        return "update";
-    }
     if previous_path.is_some() {
         return "move";
+    }
+    if is_update_fragment(diff) {
+        return "update";
     }
     if is_edit_tool_input(raw_input) {
         return "update";

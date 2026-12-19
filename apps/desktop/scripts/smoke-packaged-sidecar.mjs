@@ -175,7 +175,7 @@ function collectStringValues(value) {
     return [];
 }
 
-async function startResponsesMock({ marker, expectedToolOutput, allowContinuation = false }) {
+export async function startResponsesMock({ marker, expectedToolOutput, allowContinuation = false, expectImage = true }) {
     const requests = [];
     const server = http.createServer(async (request, response) => {
         try {
@@ -194,6 +194,14 @@ async function startResponsesMock({ marker, expectedToolOutput, allowContinuatio
             }
 
             const body = JSON.parse(await readRequestBody(request));
+            if (body.text?.format?.schema?.properties?.title) {
+                response.writeHead(200, { "content-type": "text/event-stream" });
+                response.end(formatSse([responseCreated("title"), {
+                    type: "response.output_item.done", item: {type:"message",role:"assistant",id:"title-1",
+                        content:[{type:"output_text",text:JSON.stringify({title:"Codex ACP smoke"})}]},
+                }, responseCompleted("title")]));
+                return;
+            }
             requests.push(body);
             let events;
             if (requests.length === 1) {
@@ -209,7 +217,7 @@ async function startResponsesMock({ marker, expectedToolOutput, allowContinuatio
                     item.content?.some((content) =>
                         content.type === "input_image" &&
                         /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(content.image_url)));
-                if (!hasInlineImage) {
+                if (expectImage && !hasInlineImage) {
                     throw new Error("ACP image did not reach Responses through the inline image store");
                 }
                 events = [

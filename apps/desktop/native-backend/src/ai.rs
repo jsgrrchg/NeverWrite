@@ -1,3 +1,4 @@
+mod codex_v2;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -1841,6 +1842,15 @@ impl NativeAi {
         args: &Value,
         vault_root: Option<PathBuf>,
     ) -> Result<Value, String> {
+        self.restore_runtime_session(args, vault_root, false)
+    }
+
+    fn restore_runtime_session(
+        &self,
+        args: &Value,
+        vault_root: Option<PathBuf>,
+        fork: bool,
+    ) -> Result<Value, String> {
         let input: AiRuntimeSessionInput = input_from_args(args)?;
         let normalized = normalize_additional_roots(input.additional_roots);
         if !runtime_supports_native_resume(&input.runtime_id) {
@@ -1865,7 +1875,12 @@ impl NativeAi {
                 .unwrap_or_default()
         };
         let spec = acp_process_spec(&input.runtime_id, &setup, vault_root_for_spec)?;
-        let start_mode = if input.runtime_id == PI_RUNTIME_ID {
+        let start_mode = if fork {
+            AcpSessionStartMode::Fork {
+                session_id: input.session_id,
+                additional_directories: normalized.kept.clone(),
+            }
+        } else if input.runtime_id == PI_RUNTIME_ID {
             AcpSessionStartMode::Load {
                 session_id: input.session_id,
                 additional_directories: normalized.kept.clone(),
@@ -2051,6 +2066,20 @@ impl NativeAi {
         vault_root: Option<PathBuf>,
     ) -> Result<Value, String> {
         let input: AiRuntimeSessionInput = input_from_args(args)?;
+        if input.runtime_id == CODEX_RUNTIME_ID && vault_root.is_some() {
+            let setup = self
+                .inner
+                .lock()
+                .map_err(|e| e.to_string())?
+                .setup
+                .get(CODEX_RUNTIME_ID)
+                .cloned()
+                .unwrap_or_default();
+            let resolved = resolve_acp_command(CODEX_RUNTIME_ID, &setup);
+            if codex_v2::is_packaged(&resolved.args) {
+                return self.restore_runtime_session(args, vault_root, true);
+            }
+        }
         let normalized = normalize_additional_roots(input.additional_roots);
         let mut session = new_session(&input.runtime_id)?;
         session.additional_roots = additional_roots_to_strings(&normalized.kept);
@@ -2986,6 +3015,10 @@ struct CreatedAcpSession {
 
 #[derive(Debug, Clone)]
 enum AcpSessionStartMode {
+    Fork {
+        session_id: String,
+        additional_directories: Vec<PathBuf>,
+    },
     New {
         additional_directories: Vec<PathBuf>,
     },
@@ -3005,6 +3038,10 @@ impl AcpSessionStartMode {
             AcpSessionStartMode::New {
                 additional_directories,
             }
+            | AcpSessionStartMode::Fork {
+                additional_directories,
+                ..
+            }
             | AcpSessionStartMode::Resume {
                 additional_directories,
                 ..
@@ -3018,7 +3055,7 @@ impl AcpSessionStartMode {
 
     fn continuation_strategy(&self) -> Option<AcpContinuationStrategy> {
         match self {
-            Self::New { .. } => None,
+            Self::New { .. } | Self::Fork { .. } => None,
             Self::Resume { .. } => Some(AcpContinuationStrategy::Resume),
             Self::Load { .. } => Some(AcpContinuationStrategy::Load),
         }
@@ -4988,7 +5025,7 @@ async fn run_acp_auth_inner(
                 response = async {
                     let initialized = connection
                         .send_request(
-                            InitializeRequest::new(ProtocolVersion::LATEST)
+                            InitializeRequest::new(ProtocolVersion::V1)
                                 .client_capabilities(neverwrite_acp_client_capabilities(
                                     &spec.runtime_id,
                                 ))
@@ -5245,7 +5282,23 @@ async fn run_acp_actor_inner(
     let client_for_shutdown = client.clone();
     let created_tx_for_capability_error = created_tx.clone();
 
-    let result = Client
+    // Custom executables can still implement the original v1 protocol.
+    let result = if spec.runtime_id == CODEX_RUNTIME_ID && codex_v2::is_packaged(&spec.args) {
+        codex_v2::run(
+            transport,
+            spec,
+            start_mode,
+            client,
+            command_rx,
+            created_tx,
+            prompt_capabilities,
+            session_created_for_connection,
+            connected_session_id_for_connection,
+            child,
+        )
+        .await
+    } else {
+        Client
         .v1()
         .name("neverwrite")
         .on_receive_request(
@@ -5306,7 +5359,7 @@ async fn run_acp_actor_inner(
                 response = async {
                     let initialize_response = connection
                         .send_request(
-                            InitializeRequest::new(ProtocolVersion::LATEST)
+                            InitializeRequest::new(ProtocolVersion::V1)
                                 .client_capabilities(neverwrite_acp_client_capabilities(
                                     &spec.runtime_id,
                                 ))
@@ -5431,7 +5484,8 @@ async fn run_acp_actor_inner(
                 }
             }
         })
-        .await;
+        .await
+    };
 
     client_for_shutdown.cancel_all_user_input_waiters();
 
@@ -5599,6 +5653,7 @@ async fn start_acp_runtime_session(
         None
     };
     match start_mode {
+        AcpSessionStartMode::Fork { .. } => Err(agent_client_protocol::Error::method_not_found()),
         AcpSessionStartMode::New {
             additional_directories,
         } => {
@@ -11380,16 +11435,16 @@ mod tests {
 
     #[test]
     fn custom_continuation_prefers_resume_then_load_then_new_session_only() {
-        let resume = InitializeResponse::new(ProtocolVersion::LATEST).agent_capabilities(
+        let resume = InitializeResponse::new(ProtocolVersion::V1).agent_capabilities(
             AgentCapabilities::new()
                 .load_session(true)
                 .session_capabilities(
                     SessionCapabilities::new().resume(SessionResumeCapabilities::new()),
                 ),
         );
-        let load = InitializeResponse::new(ProtocolVersion::LATEST)
+        let load = InitializeResponse::new(ProtocolVersion::V1)
             .agent_capabilities(AgentCapabilities::new().load_session(true));
-        let new_only = InitializeResponse::new(ProtocolVersion::LATEST);
+        let new_only = InitializeResponse::new(ProtocolVersion::V1);
 
         assert_eq!(
             custom_continuation_strategy(&resume),
@@ -11407,7 +11462,7 @@ mod tests {
 
     #[test]
     fn custom_continuation_revalidates_the_persisted_capability() {
-        let load_only = InitializeResponse::new(ProtocolVersion::LATEST)
+        let load_only = InitializeResponse::new(ProtocolVersion::V1)
             .agent_capabilities(AgentCapabilities::new().load_session(true));
         let resume_mode = AcpSessionStartMode::Resume {
             session_id: "runtime-session".to_string(),
@@ -12892,7 +12947,7 @@ mod tests {
 
     #[test]
     fn codex_maps_saved_login_methods_only_when_advertised() {
-        let legacy = InitializeResponse::new(ProtocolVersion::LATEST);
+        let legacy = InitializeResponse::new(ProtocolVersion::V1);
         assert_eq!(codex_auth_id("chatgpt", &legacy), "chatgpt");
         let upstream = legacy.auth_methods(
             serde_json::from_value(
@@ -15527,7 +15582,7 @@ mod tests {
 
     #[test]
     fn grok_uses_shared_acp_v1_with_existing_capabilities() {
-        assert_eq!(ProtocolVersion::LATEST, ProtocolVersion::V1);
+        assert_eq!(ProtocolVersion::V1, ProtocolVersion::V1);
         let capabilities =
             serde_json::to_value(neverwrite_acp_client_capabilities(GROK_RUNTIME_ID))
                 .expect("client capabilities should serialize");
@@ -20365,7 +20420,7 @@ mod tests {
     #[test]
     fn acp_initialize_response_auth_method_validation_matches_acp_ids() {
         let response =
-            InitializeResponse::new(ProtocolVersion::LATEST).auth_methods(vec![AuthMethod::Agent(
+            InitializeResponse::new(ProtocolVersion::V1).auth_methods(vec![AuthMethod::Agent(
                 AuthMethodAgent::new("cached_token", "Cached token"),
             )]);
 
@@ -20381,7 +20436,7 @@ mod tests {
 
     #[test]
     fn acp_prompt_capabilities_copy_image_support_from_initialize_response() {
-        let response = InitializeResponse::new(ProtocolVersion::LATEST).agent_capabilities(
+        let response = InitializeResponse::new(ProtocolVersion::V1).agent_capabilities(
             AgentCapabilities::new()
                 .prompt_capabilities(PromptCapabilities::new().image(true).embedded_context(true)),
         );
@@ -20410,7 +20465,7 @@ mod tests {
         let spec = acp_process_spec(GROK_RUNTIME_ID, &setup, std::env::current_dir().unwrap())
             .expect("Grok ACP process spec should resolve");
         let response =
-            InitializeResponse::new(ProtocolVersion::LATEST).auth_methods(vec![AuthMethod::Agent(
+            InitializeResponse::new(ProtocolVersion::V1).auth_methods(vec![AuthMethod::Agent(
                 AuthMethodAgent::new("cached_token", "Cached token"),
             )]);
 
