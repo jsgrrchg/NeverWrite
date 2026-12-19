@@ -7,10 +7,6 @@ import readline from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { smokeClaudeRuntime } from "./smoke-claude-runtime.mjs";
 
-import {
-    isolateExecutableForSmoke,
-    removeSmokeTempDirectory,
-} from "./packaged-sidecar-isolation.mjs";
 
 const appRoot = fileURLToPath(new URL("..", import.meta.url));
 const executableName =
@@ -621,36 +617,6 @@ async function smokeCodexAcpCodeMode(acpPath, hostPath, node) {
         expectedToolOutput: (output) => output.includes(marker),
         requireStandaloneHost: true,
     });
-}
-
-export async function smokeMissingCodeModeHostFailsClosed(acpPath, packagedHostPath) {
-    const isolatedRuntimeDir = await fs.mkdtemp(
-        path.join(os.tmpdir(), "neverwrite-missing-code-mode-host-"),
-    );
-    const isolatedAcpPath = path.join(
-        isolatedRuntimeDir,
-        path.basename(acpPath),
-    );
-    const missingHostPath = path.join(
-        isolatedRuntimeDir,
-        path.basename(packagedHostPath),
-    );
-    const marker = "neverwrite_missing_code_mode_host_smoke";
-    try {
-        await isolateExecutableForSmoke(acpPath, isolatedAcpPath);
-        await runCodeModeTurn({
-            acpPath: isolatedAcpPath,
-            hostPath: missingHostPath,
-            marker,
-            expectedToolOutput: (output) =>
-                output.includes(missingHostPath) &&
-                (output.includes("host executable was not found") ||
-                    output.includes("failed to spawn code-mode host")),
-            requireStandaloneHost: false,
-        });
-    } finally {
-        await removeSmokeTempDirectory(isolatedRuntimeDir);
-    }
 }
 
 async function smokePing(sidecarPath) {

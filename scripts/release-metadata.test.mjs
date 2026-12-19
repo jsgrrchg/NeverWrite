@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import {
     collectElectronBuildIssues,
     collectReleaseIdentityIssues,
-    collectVendoredCodexAcpIssues,
+    collectCodexAcpIssues, readCodexAcpMetadata,
     collectVersionIssues,
     getChangelogEntry,
     normalizeReleaseTag,
@@ -89,36 +89,12 @@ test("collectVersionIssues reports stale web clipper versions", () => {
     );
 });
 
-test("collectVendoredCodexAcpIssues requires a matching locked vendor package", () => {
-    assert.deepEqual(
-        collectVendoredCodexAcpIssues({
-            cargoVersion: "0.16.0",
-            cargoLock: `version = 4
-
-[[package]]
-name = "codex-acp"
-version = "0.16.0"
-`,
-        }),
-        [],
-    );
-
-    assert.deepEqual(
-        collectVendoredCodexAcpIssues({
-            cargoVersion: "0.16",
-            cargoLock: `version = 3
-
-[[package]]
-name = "codex-acp"
-version = "0.15.0"
-`,
-        }),
-        [
-            'vendor/codex-acp/Cargo.toml version "0.16" is not strict semver (X.Y.Z).',
-            "vendor/codex-acp/Cargo.lock must use lockfile format version 4.",
-            "vendor/codex-acp/Cargo.lock does not lock codex-acp at 0.16.",
-        ],
-    );
+test("Codex release metadata requires matching adapter and native CLI", () => {
+    const inputs = readCodexAcpMetadata();
+    assert.deepEqual(collectCodexAcpIssues(inputs), []);
+    inputs.baseline.version = "0.0.0";
+    inputs.baseline.codex = "0.0.0";
+    assert.equal(collectCodexAcpIssues(inputs).length, 2);
 });
 
 test("collectReleaseIdentityIssues enforces the NeverWrite desktop identity", () => {

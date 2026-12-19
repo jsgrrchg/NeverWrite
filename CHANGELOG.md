@@ -34,6 +34,12 @@ refactors, dependency updates, CI changes, and code cleanup do not belong here.
 
 ---
 
+## Unreleased
+
+### Changed
+
+- Codex child chats show delegated work and messages. Send new instructions through the parent chat. You can stop an individual child when Codex allows it.
+
 ## [0.8.16] - 2026-11-20
 
 ### Changed

@@ -4,9 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
 
-import { AcpClient, runCodeModeTurn, smokeMissingCodeModeHostFailsClosed } from "./smoke-packaged-sidecar.mjs";
+import { AcpClient, runCodeModeTurn } from "./smoke-packaged-sidecar.mjs";
 
-// Use independently built runtime pairs. All state and requests stay in the
+// Use a previous native adapter and the prepared npm dist/index.js. All state and requests stay in the
 // temporary CODEX_HOME and loopback Responses mock owned by runCodeModeTurn.
 const { values } = parseArgs({
     options: {
@@ -16,7 +16,7 @@ const { values } = parseArgs({
 });
 
 assert(values.previous && values.current,
-    "Usage: node scripts/smoke-codex-runtime-upgrade.mjs --previous <codex-acp> --current <codex-acp>");
+    "Usage: node scripts/smoke-codex-runtime-upgrade.mjs --previous <codex-acp> --current <dist/index.js>");
 const previous = path.resolve(values.previous);
 const current = path.resolve(values.current);
 assert.notEqual(previous, current, "Supply two separately built runtime versions");
@@ -34,7 +34,7 @@ await runCodeModeTurn({
             for (const restoreMethod of ["load", "resume"]) {
                 const label = `${transition}/${restoreMethod}`;
                 const client = new AcpClient(executable, {
-                    ...process.env,
+                    ...process.env, CODEX_PATH: "", CODEX_API_KEY: "", OPENAI_API_KEY: "",
                     CODEX_HOME: codexHome,
                     NEVERWRITE_PACKAGING_SMOKE_API_KEY: "neverwrite-packaging-smoke",
                 });
@@ -116,7 +116,7 @@ await runCodeModeTurn({
 
             for (const restoreMethod of ["load", "resume"]) {
                 const client = new AcpClient(current, {
-                    ...process.env,
+                    ...process.env, CODEX_PATH: "", CODEX_API_KEY: "", OPENAI_API_KEY: "",
                     CODEX_HOME: paginatedHome,
                     NEVERWRITE_PACKAGING_SMOKE_API_KEY: "neverwrite-packaging-smoke",
                 });
@@ -147,6 +147,3 @@ await runCodeModeTurn({
         }
     },
 });
-
-await smokeMissingCodeModeHostFailsClosed(current, path.join(path.dirname(current), hostName));
-console.log("Codex current runtime failed closed without its matching code-mode host.");

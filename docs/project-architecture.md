@@ -56,8 +56,7 @@ crates/
   diff/                 Diff/action-log engine and WASM bindings for review
   ai/                   Shared AI runtime/session/events/persistence types
 
-vendor/
-  codex-acp/            Vendored Codex ACP adapter used for release builds
+apps/desktop/runtimes/  Locked npm runtime manifests
 
 scripts/                Root release, appcast, version, and validation utilities
 release/appcast/        Appcast and release topology documentation
@@ -216,9 +215,7 @@ Settings / AI chat UI
 
 The backend combines built-in descriptors for Codex, Claude, Grok, Kilo,
 OpenCode, and Pi with active custom ACP definitions persisted in app data.
-Codex has vendored release inputs under `vendor/`; Claude and the Pi ACP adapter
-are prepared from exact npm dependencies under `apps/desktop/runtimes/claude/`
-and `apps/desktop/runtimes/pi/`. The Pi adapter runs with embedded Node, while
+Codex, Claude and Pi use exact npm dependencies under `apps/desktop/runtimes/`. The Pi adapter runs with embedded Node, while
 the user's Pi CLI must be installed separately and available on `PATH`; Pi owns
 its model and credential configuration. Grok, Kilo, and OpenCode are integrated
 as external runtimes that must be found on `PATH` or configured by override.
@@ -309,8 +306,7 @@ Release builds stage more than the renderer bundle:
   release asset staging, bundle verification, and smoke tests.
 - Root release/appcast utilities live in [`scripts`](../scripts), with appcast
   details in [`release/appcast/README.md`](../release/appcast/README.md).
-- Vendored Codex components are documented in
-  [`vendor/README.md`](../vendor/README.md).
+- [Codex runtime maintenance](../apps/desktop/runtimes/codex/README.md)
 - The packaged Claude npm runtime is documented in
   [`apps/desktop/runtimes/claude/README.md`](../apps/desktop/runtimes/claude/README.md).
 - The packaged Pi ACP adapter is documented in

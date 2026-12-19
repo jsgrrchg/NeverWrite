@@ -27,14 +27,6 @@ export const WEB_CLIPPER_PACKAGE_JSON_PATH = path.join(
     REPO_ROOT,
     "apps/web-clipper/package.json",
 );
-export const CODEX_ACP_CARGO_TOML_PATH = path.join(
-    REPO_ROOT,
-    "vendor/codex-acp/Cargo.toml",
-);
-export const CODEX_ACP_CARGO_LOCK_PATH = path.join(
-    REPO_ROOT,
-    "vendor/codex-acp/Cargo.lock",
-);
 export const CHANGELOG_PATH = path.join(REPO_ROOT, "CHANGELOG.md");
 
 const STRICT_SEMVER_RE = /^\d+\.\d+\.\d+$/;
@@ -82,13 +74,12 @@ export function readDesktopVersions() {
     };
 }
 
-export function readVendoredCodexAcpMetadata() {
-    const cargoToml = readFile(CODEX_ACP_CARGO_TOML_PATH);
-    const cargoLock = readFile(CODEX_ACP_CARGO_LOCK_PATH);
-
+export function readCodexAcpMetadata() {
+    const dir = path.join(REPO_ROOT, "apps/desktop/runtimes/codex");
     return {
-        cargoVersion: readCargoPackageVersion(cargoToml, CODEX_ACP_CARGO_TOML_PATH),
-        cargoLock,
+        manifest: readJsonFile(path.join(dir,"package.json")),
+        lock: readJsonFile(path.join(dir,"package-lock.json")),
+        baseline: readJsonFile(path.join(dir,"baseline.json")),
     };
 }
 
@@ -137,32 +128,14 @@ export function readCargoPackageVersion(cargoTomlText, sourcePath) {
     );
 }
 
-export function collectVendoredCodexAcpIssues({ cargoVersion, cargoLock }) {
+export function collectCodexAcpIssues({manifest, lock, baseline}) {
+    const name = "@agentclientprotocol/codex-acp";
     const issues = [];
-    if (!isStrictSemver(cargoVersion)) {
-        issues.push(
-            `vendor/codex-acp/Cargo.toml version "${cargoVersion}" is not strict semver (X.Y.Z).`,
-        );
-    }
-    if (!/^version\s*=\s*4\s*$/m.test(cargoLock)) {
-        issues.push("vendor/codex-acp/Cargo.lock must use lockfile format version 4.");
-    }
-
-    const packageBlocks = cargoLock.split("[[package]]");
-    const packageIsLocked = packageBlocks.some(
-        (block) =>
-            /^name\s*=\s*"codex-acp"\s*$/m.test(block) &&
-            new RegExp(
-                `^version\\s*=\\s*"${cargoVersion.replaceAll(".", "\\.")}"\\s*$`,
-                "m",
-            ).test(block),
-    );
-    if (!packageIsLocked) {
-        issues.push(
-            `vendor/codex-acp/Cargo.lock does not lock codex-acp at ${cargoVersion}.`,
-        );
-    }
-
+    if (!isStrictSemver(baseline.version) || manifest.dependencies[name] !== baseline.version ||
+        lock.packages["node_modules/" + name]?.version !== baseline.version)
+        issues.push("Codex ACP must match the pinned npm adapter version.");
+    if (!isStrictSemver(baseline.codex) || lock.packages["node_modules/@openai/codex"]?.version !== baseline.codex)
+        issues.push("Codex CLI must match the pinned npm runtime version.");
     return issues;
 }
 
