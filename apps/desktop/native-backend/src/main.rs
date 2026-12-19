@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod acp_providers;
 mod ai;
 mod ai_history;
+mod codex_launch;
 mod custom_acp;
 mod devtools;
 mod runtime_catalog;
@@ -3137,6 +3138,7 @@ fn write_output(output: &RpcOutput) -> io::Result<()> {
 }
 
 fn main() {
+    codex_launch::launch_if_requested();
     let stdin = io::stdin();
     let (event_tx, event_rx) = mpsc::channel::<RpcOutput>();
     thread::spawn(move || {

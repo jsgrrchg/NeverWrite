@@ -5006,6 +5006,12 @@ fn apply_acp_process_environment(command: &mut Command, spec: &AcpProcessSpec) {
         command.env(key, value);
     }
     if spec.runtime_id == CODEX_RUNTIME_ID {
+        if codex_v2::is_packaged(&spec.args) {
+            // The upstream protocol trace includes login request payloads.
+            command
+                .env_remove("APP_SERVER_LOGS")
+                .env_remove("DEFAULT_AUTH_REQUEST");
+        }
         match spec.auth_method.as_deref() {
             Some("openai-api-key") => {
                 command.env_remove("CODEX_API_KEY");
@@ -5266,6 +5272,21 @@ async fn run_acp_actor_inner(
     command.stderr(std::process::Stdio::piped());
     command.kill_on_drop(true);
     apply_acp_process_environment(&mut command, &spec);
+    if spec.runtime_id == CODEX_RUNTIME_ID
+        && codex_v2::is_packaged(&spec.args)
+        && matches!(
+            spec.auth_method.as_deref(),
+            Some("openai-api-key" | "codex-api-key")
+        )
+    {
+        crate::codex_launch::configure(
+            &mut command,
+            &spec.program,
+            Path::new(&spec.args[0]),
+            spec.env.get("CODEX_PATH").map(String::as_str),
+        )
+        .map_err(|error| error.to_string())?;
+    }
     #[cfg(unix)]
     {
         command.process_group(0);

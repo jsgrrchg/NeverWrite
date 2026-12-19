@@ -145,6 +145,11 @@ Use one of:
 
 The embedded Node executable starts the published Codex ACP adapter at
 `embedded/codex-acp/dist/index.js`. It launches its locked Codex CLI and App Server.
+For API keys, the native sidecar invokes the CLI with the ephemeral credential
+store so that signing in leaves the CLI's saved ChatGPT login intact. A configured
+`CODEX_PATH` still selects the CLI. NeverWrite disables the adapter's raw App Server
+trace because it can contain login payloads.
+
 Run `npm run codex:prepare` from `apps/desktop` to prepare the development cache.
 See [Codex runtime maintenance](../apps/desktop/runtimes/codex/README.md).
 

@@ -26,6 +26,11 @@ let client;
 try {
     await fs.mkdir(vaultPath);
     await fs.mkdir(home);
+    const savedLogin = JSON.stringify({
+        OPENAI_API_KEY: "original-test-login",
+    });
+    const credentials = path.join(home, "auth.json");
+    await fs.writeFile(credentials, savedLogin);
     await fs.mkdir(path.join(home, "prompts"));
     await fs.writeFile(
         path.join(home, "prompts", "test-codex.md"),
@@ -35,6 +40,7 @@ try {
         path.join(home, "config.toml"),
         `model = "test-gpt-5.1-codex"
 model_provider = "smoke"
+cli_auth_credentials_store = "file"
 [features.code_mode]
 enabled = true
 [model_providers.smoke]
@@ -56,7 +62,8 @@ wire_api = "responses"
             CODEX_HOME: home,
             CODEX_PATH: "",
             NEVERWRITE_CODEX_ACP_BIN: "",
-            OPENAI_API_KEY: "",
+            OPENAI_API_KEY: "neverwrite-test-key",
+            APP_SERVER_LOGS: path.join(home, "sensitive-logs"),
             CODEX_API_KEY: "",
             NEVERWRITE_PACKAGING_SMOKE_API_KEY: "neverwrite-packaging-smoke",
         },
@@ -67,6 +74,10 @@ wire_api = "responses"
         vaultPath,
     });
     assert.equal(session.model_id, "test-gpt-5.1-codex");
+    assert.equal(await fs.readFile(credentials, "utf8"), savedLogin);
+    await assert.rejects(fs.stat(path.join(home, "sensitive-logs")), {
+        code: "ENOENT",
+    });
     async function runTurn(sessionId, content) {
         const cursor = client.eventCursor();
         await client.invoke("ai_send_message", {
@@ -155,6 +166,25 @@ wire_api = "responses"
         sessionId: resumed.session_id,
     });
 
+    const keySetup = await client.invoke("ai_update_setup", {
+        runtimeId: "codex-acp",
+        input: {
+            codex_api_key: {
+                action: "set",
+                value: "neverwrite-test-codex-key",
+            },
+        },
+    });
+    assert.equal(keySetup.auth_method, "codex-api-key");
+    const keyed = await client.invoke("ai_create_session", {
+        input: { runtime_id: "codex-acp", additional_roots: null },
+        vaultPath,
+    });
+    await client.invoke("ai_delete_runtime_session", {
+        sessionId: keyed.session_id,
+    });
+    await client.invoke("ai_logout", { runtimeId: "codex-acp", vaultPath });
+    assert.equal(await fs.readFile(credentials, "utf8"), savedLogin);
     console.log(
         "Codex native session retained context after fork and resume and cancelled an active turn.",
     );
