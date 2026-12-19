@@ -185,6 +185,9 @@ export function normalizeBackendSession(
         parentSessionId: session.parent_session_id ?? null,
         runtimeSessionId: session.runtime_session_id ?? session.session_id,
         closedAt: session.closed_at ?? null,
+        subagentState: session.subagent_state,
+        subagentStopReason: session.subagent_stop_reason,
+        canCancelSubagent: session.can_cancel_subagent,
         // Backend titles come from the runtime/persisted session state. Manual
         // renames live only in customTitle on the renderer side.
         customTitle: null,

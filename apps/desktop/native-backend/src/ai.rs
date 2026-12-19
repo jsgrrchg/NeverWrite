@@ -2184,6 +2184,11 @@ impl NativeAi {
                         .to_string(),
                 );
             }
+            if managed.session.runtime_id == CODEX_RUNTIME_ID
+                && managed.session.parent_session_id.is_some()
+            {
+                return Err("Send instructions to the parent Codex session.".into());
+            }
             let handle = managed
                 .runtime_handle
                 .clone()
@@ -2218,6 +2223,35 @@ impl NativeAi {
 
     pub(crate) fn cancel_turn(&self, args: &Value) -> Result<Value, String> {
         let session_id = required_string(args, &["sessionId", "session_id"])?;
+        let child_handle = {
+            let state = self.inner.lock().map_err(|e| e.to_string())?;
+            let managed = state
+                .sessions
+                .get(&session_id)
+                .ok_or("AI session not found")?;
+            if managed.session.runtime_id == CODEX_RUNTIME_ID
+                && managed.session.parent_session_id.is_some()
+            {
+                if !managed.session.can_cancel_subagent {
+                    return Err("Codex has not enabled cancellation for this subagent.".into());
+                }
+                Some((
+                    managed
+                        .runtime_handle
+                        .clone()
+                        .ok_or("Subagent disconnected")?,
+                    managed.session.clone(),
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some((handle, session)) = child_handle {
+            handle.cancel(session.runtime_session_id.as_deref().unwrap_or(&session_id))?;
+            self.cancel_user_input_waiters_for_session(&session_id);
+            self.cancel_url_elicitation_waiters_for_session(&session_id);
+            return Ok(json!(session));
+        }
         self.cancel_user_input_waiters_for_session(&session_id);
         self.cancel_url_elicitation_waiters_for_session(&session_id);
         let session = {

@@ -515,7 +515,9 @@ export function AIChatSessionView({
         "Assistant";
     const isClosedSubagent = Boolean(session?.parentSessionId && session.closedAt);
     const isRemovedGeminiAcpSession = session?.runtimeId === "gemini-acp";
+    const codexChild = session?.runtimeId === "codex-acp" && Boolean(session.parentSessionId);
     const agentControlsDisabled =
+        codexChild ||
         !session ||
         isClosedSubagent ||
         isRemovedGeminiAcpSession ||
@@ -1266,6 +1268,24 @@ export function AIChatSessionView({
                                 : "flex min-h-16 shrink flex-col"
                         }
                     >
+                        {codexChild ? (
+                            <div className="flex items-center justify-between gap-3 px-4 py-3 text-sm">
+                                <span role="status">
+                                    {isClosedSubagent ? "Closed" : ({
+                                        running: "Running",
+                                        requires_action: "Waiting for your response",
+                                        idle: "Idle",
+                                    } as Record<string, string>)[session?.subagentState ?? ""] ?? "Status unavailable"}
+                                    {parentTitle ? " · " + parentTitle : ""}
+                                </span>
+                                {session?.canCancelSubagent && !isClosedSubagent && session.runtimeState !== "persisted_only" && (
+                                    <button type="button" className="rounded border px-3 py-1"
+                                        onClick={() => void chatActions.stopStreaming(sessionId)}>
+                                        Stop subagent
+                                    </button>
+                                )}
+                            </div>
+                        ) : (
                         <AIChatComposer
                             key={sessionId}
                             sessionId={sessionId}
@@ -1468,6 +1488,7 @@ export function AIChatSessionView({
                                 void chatActions.stopStreaming(sessionId);
                             }}
                         />
+                        )}
                     </div>
                     </div>
                 </div>

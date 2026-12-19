@@ -792,6 +792,11 @@ function isLiveRuntimeSession(session: AIChatSession) {
     );
 }
 
+function cannotPromptSession(session: AIChatSession) {
+    return isClosedSubagentSession(session) ||
+        (session.runtimeId === "codex-acp" && Boolean(session.parentSessionId));
+}
+
 function isClosedSubagentSession(session: AIChatSession) {
     return Boolean(session.parentSessionId && session.closedAt);
 }
@@ -9659,7 +9664,7 @@ const createChatStore: StateCreator<ChatStore> = (set, get) => {
             }
         }
 
-        if (isClosedSubagentSession(session)) {
+        if (cannotPromptSession(session)) {
             if (source === "queue") {
                 patchQueuedMessage(activeSessionId, currentItem.id, {
                     status: "failed",
@@ -14222,7 +14227,7 @@ const createChatStore: StateCreator<ChatStore> = (set, get) => {
                 return;
             }
 
-            if (isClosedSubagentSession(session)) {
+            if (cannotPromptSession(session)) {
                 return;
             }
 
@@ -14489,7 +14494,7 @@ const createChatStore: StateCreator<ChatStore> = (set, get) => {
                 !currentSession ||
                 !queuedItem ||
                 queuedItem.status === "sending" ||
-                isClosedSubagentSession(currentSession)
+                cannotPromptSession(currentSession)
             ) {
                 return;
             }
@@ -14540,7 +14545,7 @@ const createChatStore: StateCreator<ChatStore> = (set, get) => {
                 !session ||
                 session.status !== "idle" ||
                 session.isResumingSession ||
-                isClosedSubagentSession(session) ||
+                cannotPromptSession(session) ||
                 Boolean(get().queuedMessageEditBySessionId[sessionId]) ||
                 Boolean(get().pausedQueueBySessionId[sessionId])
             ) {

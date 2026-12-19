@@ -20566,7 +20566,7 @@ describe("chatStore", () => {
         });
     });
 
-    it("does not send direct prompts to subagents closed by their parent", async () => {
+    it.each([null, "123"])("blocks direct Codex child prompts with closedAt=%s", async (closedAt) => {
         const parent = {
             ...createSessionWithTrackedFiles("session-parent", []),
             runtimeId: "codex-acp",
@@ -20577,7 +20577,7 @@ describe("chatStore", () => {
         const child = {
             ...createSessionWithTrackedFiles("session-child", []),
             parentSessionId: parent.sessionId,
-            closedAt: "123",
+            closedAt,
             runtimeId: "codex-acp",
             runtimeSessionId: "runtime-child",
             runtimeState: "live" as const,
