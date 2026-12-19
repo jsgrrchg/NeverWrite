@@ -12623,6 +12623,28 @@ mod tests {
     }
 
     #[test]
+    fn codex_history_preserves_immediate_parent_across_repeated_announcements() {
+        let (tx, _rx) = mpsc::channel();
+        let state = Arc::new(Mutex::new(NativeAiInner::default()));
+        insert_test_managed_session(&state, CODEX_RUNTIME_ID, PARENT_RUNTIME_SESSION_ID);
+        let client = test_client_with_state(tx, Arc::clone(&state));
+        for _ in 0..2 {
+            for (parent, child) in [
+                (PARENT_RUNTIME_SESSION_ID, "backend"),
+                (PARENT_RUNTIME_SESSION_ID, "frontend"),
+                ("backend", "database"),
+            ] {
+                let mut meta = subagent_session_created_meta();
+                meta.insert(CODEX_ACP_PARENT_THREAD_ID_KEY.into(), json!(parent));
+                meta.insert(CODEX_ACP_CHILD_THREAD_ID_KEY.into(), json!(child));
+                let session = client.create_subagent_session_from_meta(child, Some(&meta)).unwrap();
+                assert_eq!(session.parent_session_id.as_deref(), Some(parent));
+            }
+        }
+        assert_eq!(state.lock().unwrap().sessions.len(), 4);
+    }
+
+    #[test]
     fn repeated_subagent_registration_creates_exactly_one_child_session() {
         let (event_tx, event_rx) = mpsc::channel();
         let session_state = Arc::new(Mutex::new(NativeAiInner::default()));
