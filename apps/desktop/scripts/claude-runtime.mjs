@@ -20,9 +20,13 @@ const targets = {
     "x86_64-unknown-linux-gnu": ["linux-x64"],
 };
 
+export function runtimePlatforms(target, provider) {
+    if (!Object.hasOwn(targets, target)) throw new Error(`Unsupported ${provider} target: ${target}`);
+    return targets[target];
+}
+
 export function requiredClaudePlatformPackages(target) {
-    if (!Object.hasOwn(targets, target)) throw new Error(`Unsupported Claude target: ${target}`);
-    return targets[target].map((suffix) => platformPrefix + suffix);
+    return runtimePlatforms(target, "Claude").map((suffix) => platformPrefix + suffix);
 }
 
 export function claudeHostTarget(platform = process.platform, arch = process.arch) {
@@ -158,15 +162,7 @@ export async function prepareClaudeRuntime(target = claudeHostTarget(), { force 
             return destination;
         } catch { /* Rebuild incomplete, changed or stale caches. */ }
     }
-    await fs.mkdir(path.dirname(destination), { recursive: true });
-    const lockDirectory = `${destination}.lock`;
-    await fs.mkdir(lockDirectory).catch((error) => {
-        if (error.code === "EEXIST") throw new Error(`Claude preparation already locked: ${lockDirectory}. Remove only after the other preparer has stopped.`);
-        throw error;
-    });
-    let work;
-    try {
-        work = await fs.mkdtemp(`${destination}.build-`);
+    return buildIsolatedRuntime(destination, "Claude", async (work) => {
         for (const file of ["package.json", "package-lock.json"]) {
             await fs.copyFile(path.join(claudeDefinitionRoot, file), path.join(work, file));
         }
@@ -196,6 +192,21 @@ export async function prepareClaudeRuntime(target = claudeHostTarget(), { force 
         await fs.writeFile(path.join(output, ".neverwrite-runtime.json"), JSON.stringify({
             target, fingerprint: inputs.fingerprint, version: inputs.baseline.version,
         }, null, 2) + "\n");
+        return output;
+    });
+}
+
+export async function buildIsolatedRuntime(destination, provider, build) {
+    await fs.mkdir(path.dirname(destination), { recursive: true });
+    const lockDirectory = `${destination}.lock`;
+    await fs.mkdir(lockDirectory).catch((error) => {
+        if (error.code === "EEXIST") throw new Error(`${provider} preparation already locked: ${lockDirectory}. Remove only after the other preparer has stopped.`);
+        throw error;
+    });
+    let work;
+    try {
+        work = await fs.mkdtemp(`${destination}.build-`);
+        const output = await build(work);
         // Only replace a prior generation after the entire candidate is validated.
         const previous = `${destination}.previous`;
         await fs.rm(previous, { recursive: true, force: true });
