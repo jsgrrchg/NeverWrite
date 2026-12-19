@@ -9,7 +9,28 @@ Build the debug sidecar with `cargo build -p neverwrite-native-backend` and run
 with a temporary Codex home and local Responses API fixture. It checks a tool
 turn, idle notification, fork and resume without a live account.
 
-For upgrade tests, copy both the application data and Codex home into isolated
+## Testing an upgrade
+
+From `apps/desktop`, point `old` at the extracted 0.8.16 release and `new` at
+the staged application. For example, on Linux x64 run
+
+```bash
+old=/path/to/extracted/opt/NeverWrite/resources/native-backend
+new=dist-electron-codex/linux-unpacked/resources/native-backend
+node scripts/smoke-codex-desktop-upgrade.mjs --previous "$old" --current "$new"
+node scripts/smoke-codex-runtime-upgrade.mjs \
+  --previous "$old/binaries/codex-acp" \
+  --current "$new/embedded/codex-acp/dist/index.js"
+```
+
+Both scripts create temporary data. The first uses the old backend to save
+a custom executable path and four nested chats, then checks the settings,
+models, messages and parent links after upgrade and rollback. The second
+requires the old Code Mode host beside the old adapter. It checks session
+loading, resume, rollback, re-upgrade and paginated history against a local
+Responses fixture. Verify live authentication separately with a test account.
+
+For manual upgrade tests, copy both the application data and Codex home into isolated
 directories before starting either version. Keep a pristine copy for rollback.
 Run the previous release against a fresh copy of the pre-upgrade snapshot.
 Restoring that snapshot excludes conversations and edits made after the backup.

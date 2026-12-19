@@ -149,7 +149,7 @@ function isAiEvent(eventName) {
   return (event) => event.eventName === eventName;
 }
 
-function minimalHistory(sessionId) {
+export function minimalHistory(sessionId) {
   return {
     version: 1,
     session_id: sessionId,
