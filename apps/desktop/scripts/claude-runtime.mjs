@@ -131,7 +131,7 @@ export async function validateClaudeRuntime(root, target, inputs, { requireStamp
     }
 }
 
-async function installForeignPlatformPackage(installRoot, name, entry) {
+export async function installForeignPlatformPackage(installRoot, name, entry) {
     if (!entry?.resolved || !entry.integrity?.startsWith("sha512-")) {
         throw new Error(`Missing locked tarball/integrity for ${name}`);
     }
@@ -139,7 +139,7 @@ async function installForeignPlatformPackage(installRoot, name, entry) {
     if (!response.ok) throw new Error(`Downloading ${name} failed: ${response.status}`);
     const archive = Buffer.from(await response.arrayBuffer());
     if (`sha512-${createHash("sha512").update(archive).digest("base64")}` !== entry.integrity) {
-        throw new Error(`Claude package integrity mismatch: ${name}`);
+        throw new Error(`ACP package integrity mismatch: ${name}`);
     }
     const archivePath = path.join(installRoot, "native-package.tgz");
     const destination = path.join(installRoot, "node_modules", name);
