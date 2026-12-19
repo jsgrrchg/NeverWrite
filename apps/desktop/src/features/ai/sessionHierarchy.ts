@@ -9,6 +9,7 @@ export interface AiSessionHierarchyGroup {
     root: AIChatSession;
     children: AIChatSession[];
     visibleChildren: AIChatSession[];
+    ancestry: ReadonlyMap<string, { parent: AIChatSession; depth: number }>;
     isDetachedAgent: boolean;
     isPinnedRoot: boolean;
     hasOpenSession: boolean;
@@ -165,22 +166,38 @@ export function buildAiSessionHierarchyGroups({
 
     for (const { session: root, isDetachedAgent } of roots) {
         rootSessionIds.push(root.sessionId);
-        const children = [
-            ...(childrenByParentId.get(root.sessionId) ?? []),
-        ].sort(compareSiblings);
+        const ancestry = new Map<string, { parent: AIChatSession; depth: number }>();
+        const children: AIChatSession[] = [];
         const rootMatches = sessionMatchesFilter(root, normalizedFilter);
-        const matchingChildren = normalizedFilter
-            ? children.filter((child) =>
-                  sessionMatchesFilter(child, normalizedFilter),
-              )
-            : children;
-
-        if (normalizedFilter && !rootMatches && matchingChildren.length === 0) {
-            continue;
+        const matches = new Set<string>();
+        const pending = [root];
+        while (pending.length) {
+            const parent = pending.pop()!;
+            if (parent !== root) {
+                children.push(parent);
+                if (!rootMatches && sessionMatchesFilter(parent, normalizedFilter)) {
+                    matches.add(parent.sessionId);
+                }
+            }
+            const depth = (ancestry.get(parent.sessionId)?.depth ?? 0) + 1;
+            const siblings = childrenByParentId.get(parent.sessionId) ?? [];
+            for (const child of siblings.sort(compareSiblings).reverse()) {
+                ancestry.set(child.sessionId, { parent, depth });
+                pending.push(child);
+            }
         }
+        if (!rootMatches && matches.size === 0) continue;
 
-        const visibleChildren =
-            normalizedFilter && !rootMatches ? matchingChildren : children;
+        // Keep the path to a matching grandchild visible when filtering.
+        if (!rootMatches) {
+            for (let i = children.length - 1; i >= 0; i--) {
+                const id = children[i].sessionId;
+                if (matches.has(id)) matches.add(ancestry.get(id)!.parent.sessionId);
+            }
+        }
+        const visibleChildren = rootMatches
+            ? children
+            : children.filter((child) => matches.has(child.sessionId));
         const sessionIds = [
             root.sessionId,
             ...children.map((child) => child.sessionId),
@@ -195,6 +212,7 @@ export function buildAiSessionHierarchyGroups({
             root,
             children,
             visibleChildren,
+            ancestry,
             isDetachedAgent,
             isPinnedRoot: pinnedSessionIds.has(root.sessionId),
             hasOpenSession: sessionIds.some((sessionId) =>
