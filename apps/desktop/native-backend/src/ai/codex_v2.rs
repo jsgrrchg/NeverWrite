@@ -147,7 +147,14 @@ fn permission(request: wire::RequestPermissionRequest) -> AcpResult<RequestPermi
     if tool["toolCallId"].is_null() {
         return Err(Error::invalid_params());
     }
-    tool["title"] = req["title"].take();
+    tool["title"] = match req["description"].as_str() {
+        Some(detail) if !detail.is_empty() => json!(format!(
+            "{}\n{}",
+            req["title"].as_str().unwrap_or_default(),
+            detail
+        )),
+        _ => req["title"].take(),
+    };
     normalize_tool(&mut tool);
     req["toolCall"] = tool;
     decode(req)
@@ -214,6 +221,45 @@ impl Turns {
                     );
                 } else if update["state"] == "idle" {
                     self.finish(client, &id);
+                }
+                return Ok(());
+            }
+            Some("terminal_update" | "terminal_output_chunk") => {
+                // Codex uses the tool call id as its terminal id. Retain the
+                // existing activity summary without exposing terminal controls.
+                let Some(terminal) = update["terminalId"].as_str() else {
+                    return Ok(());
+                };
+                let key = call_state_key(&id, terminal);
+                let snapshot = update.get("output");
+                let encoded = snapshot.map_or(&update["data"], |o| &o["data"]);
+                if let Some(bytes) = encoded
+                    .as_str()
+                    .and_then(|data| BASE64_STANDARD.decode(data).ok())
+                {
+                    let mut outputs = client.terminal_output.lock().unwrap();
+                    let buffer = outputs.entry(key.clone()).or_default();
+                    if snapshot.is_some() {
+                        buffer.clear();
+                    }
+                    buffer.push_str(&String::from_utf8_lossy(&bytes));
+                    trim_terminal_buffer(buffer);
+                } else if snapshot.is_some_and(Value::is_null) {
+                    client.terminal_output.lock().unwrap().remove(&key);
+                }
+                if let Some(exit) = update.get("exitStatus") {
+                    let mut exits = client.terminal_exit.lock().unwrap();
+                    if exit.is_null() {
+                        exits.remove(&key);
+                    } else {
+                        exits.insert(
+                            key,
+                            TerminalExitMeta {
+                                exit_code: exit["exitCode"].as_i64(),
+                                signal: exit["signal"].as_str().map(str::to_string),
+                            },
+                        );
+                    }
                 }
                 return Ok(());
             }

@@ -175,7 +175,7 @@ function collectStringValues(value) {
     return [];
 }
 
-export async function startResponsesMock({ marker, expectedToolOutput, allowContinuation = false, expectImage = true }) {
+export async function startResponsesMock({ marker, expectedToolOutput, allowContinuation = false, expectImage = true, holdRequest }) {
     const requests = [];
     const server = http.createServer(async (request, response) => {
         try {
@@ -203,6 +203,11 @@ export async function startResponsesMock({ marker, expectedToolOutput, allowCont
                 return;
             }
             requests.push(body);
+            if (holdRequest?.(body)) {
+                response.writeHead(200, { "content-type": "text/event-stream" });
+                response.write(formatSse([responseCreated("neverwrite-pending")]));
+                return;
+            }
             let events;
             if (requests.length === 1) {
                 if (

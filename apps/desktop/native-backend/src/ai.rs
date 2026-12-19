@@ -13006,6 +13006,33 @@ mod tests {
     }
 
     #[test]
+    fn v2_tool_summary_uses_authoritative_output_in_the_correct_session() {
+        let (tx, _rx) = mpsc::channel();
+        let client = test_client(tx);
+        let turns = codex_v2::Turns::default();
+        let notify = |id: &str, update: Value| {
+            let n = serde_json::from_value(json!({"sessionId":id,"update":update})).unwrap();
+            run_client_future(turns.notify(&client, n)).unwrap();
+        };
+        for id in ["root", "child"] {
+            notify(
+                id,
+                json!({"sessionUpdate":"terminal_output_chunk","terminalId":"call",
+                "data":BASE64_STANDARD.encode("partial")}),
+            );
+        }
+        notify(
+            "child",
+            json!({"sessionUpdate":"terminal_update","terminalId":"call",
+            "output":{"data":BASE64_STANDARD.encode("complete")},"exitStatus":{"exitCode":0}}),
+        );
+        assert_eq!(client.terminal_summary("root", "call").unwrap(), "partial");
+        let summary = client.terminal_summary("child", "call").unwrap();
+        assert!(summary.starts_with("complete"));
+        assert!(!summary.contains("partial"));
+    }
+
+    #[test]
     fn v2_children_keep_independent_foreground_work_background_and_message_views() {
         let (tx, rx) = mpsc::channel();
         let state = Arc::new(Mutex::new(NativeAiInner::default()));

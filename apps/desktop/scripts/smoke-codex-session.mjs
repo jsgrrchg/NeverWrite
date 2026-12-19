@@ -6,10 +6,17 @@ import { SidecarClient } from "./smoke-electron-ai-runtime.mjs";
 import { startResponsesMock } from "./smoke-packaged-sidecar.mjs";
 
 const marker = "neverwrite_native_codex_test";
+const pending = Promise.withResolvers();
 const mock = await startResponsesMock({
     marker,
     expectImage: false,
     allowContinuation: true,
+    holdRequest(body) {
+        if (!JSON.stringify(body.input).includes("neverwrite-hold-for-cancel"))
+            return false;
+        pending.resolve();
+        return true;
+    },
     expectedToolOutput: (output) => output.includes(marker),
 });
 const root = await fs.mkdtemp(path.join(os.tmpdir(), "neverwrite-codex-v2-"));
@@ -20,7 +27,10 @@ try {
     await fs.mkdir(vaultPath);
     await fs.mkdir(home);
     await fs.mkdir(path.join(home, "prompts"));
-    await fs.writeFile(path.join(home, "prompts", "test-codex.md"), "Run $TOPIC");
+    await fs.writeFile(
+        path.join(home, "prompts", "test-codex.md"),
+        "Run $TOPIC",
+    );
     await fs.writeFile(
         path.join(home, "config.toml"),
         `model = "test-gpt-5.1-codex"
@@ -111,7 +121,43 @@ wire_api = "responses"
     assert.equal(resumed.model_id, session.model_id);
     await runTurn(resumed.session_id, "Continue the original");
     assert.equal(mock.requests.length, 4);
-    console.log("Codex native session retained context after fork and resume.");
+    const cursor = client.eventCursor();
+    await client.invoke("ai_send_message", {
+        sessionId: resumed.session_id,
+        content: "neverwrite-hold-for-cancel",
+        attachments: [],
+    });
+    await Promise.race([
+        pending.promise,
+        new Promise((_, reject) =>
+            setTimeout(
+                () =>
+                    reject(
+                        new Error(
+                            "Codex did not start the cancellation fixture",
+                        ),
+                    ),
+                15000,
+            ).unref(),
+        ),
+    ]);
+    await client.invoke("ai_cancel_turn", { sessionId: resumed.session_id });
+    await client.waitEventAfter(
+        cursor,
+        (event) =>
+            event.eventName === "ai://message-completed" &&
+            event.payload.session_id === resumed.session_id &&
+            event.payload.turn_complete,
+        "Codex cancellation",
+        15000,
+    );
+    await client.invoke("ai_delete_runtime_session", {
+        sessionId: resumed.session_id,
+    });
+
+    console.log(
+        "Codex native session retained context after fork and resume and cancelled an active turn.",
+    );
 } finally {
     client?.dispose();
     await mock.close();
