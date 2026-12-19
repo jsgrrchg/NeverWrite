@@ -26,7 +26,7 @@
     },
     "dependencies": {
         "defuddle": "^0.19.1",
-        "dompurify": "^3.4.17",
+        "dompurify": "^3.5.0",
         "react": "^19.2.5",
         "react-dom": "^19.2.5"
     },
@@ -40,7 +40,7 @@
         "jsdom": "^26.1.0",
         "tailwindcss": "^4.2.4",
         "typescript": "^6.0.3",
-        "vite": "^8.3.5",
+        "vite": "^8.3.7",
         "vitest": "^4.1.12",
         "wxt": "^0.21.4"
     }
