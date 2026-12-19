@@ -117,6 +117,60 @@ impl ToolDiffState {
         tool_call: &ToolCall,
     ) -> Vec<AiFileDiffPayload> {
         let cwd = self.session_cwd(session_id);
+        // Published Codex ACP v1 reports one context fragment per update. Never
+        // pass those fragments to whole-file rollback as independent snapshots.
+        if tool_call.content.iter().any(|content| {
+            matches!(content,
+            ToolCallContent::Diff(d) if is_update_fragment(d))
+        }) {
+            let mut diffs = collect_tool_call_diffs(tool_call, cwd.as_deref());
+            let mut paths = HashSet::new();
+            for item in &tool_call.content {
+                let ToolCallContent::Diff(diff) = item else {
+                    continue;
+                };
+                if !is_update_fragment(diff) {
+                    continue;
+                }
+                let path = to_display_path(&diff.path, cwd.as_deref());
+                if !paths.insert(path.clone()) {
+                    continue;
+                }
+                let fragments: Vec<_> = diffs.iter().filter(|d| d.path == path).collect();
+                let before = self.get_file_baseline(session_id, &path);
+                let after = cwd.as_ref().and_then(|root| {
+                    if tool_call.status != ToolCallStatus::Completed {
+                        return None;
+                    }
+                    let file = root.join(&path).canonicalize().ok()?;
+                    if !file.starts_with(root.canonicalize().ok()?)
+                        || !file.is_file()
+                        || file.metadata().ok()?.len() > 8 * 1024 * 1024
+                    {
+                        return None;
+                    }
+                    fs::read_to_string(file).ok()
+                });
+                let snapshot = if let Some(before) = before {
+                    apply_fragments(&before, &fragments, false)
+                        .filter(|expected| after.as_ref().is_none_or(|disk| disk == expected))
+                        .map(|new| (before, new))
+                } else {
+                    after.and_then(|disk| {
+                        apply_fragments(&disk, &fragments, true).map(|old| (old, disk))
+                    })
+                };
+                if let Some((old, new)) = snapshot {
+                    let mut full = fragments[0].clone();
+                    full.old_text = Some(old);
+                    full.new_text = Some(new);
+                    full.reversible = true;
+                    diffs.retain(|d| d.path != path);
+                    diffs.push(full);
+                }
+            }
+            return diffs;
+        }
         let actual = collect_tool_call_diffs(tool_call, cwd.as_deref());
 
         if tool_call.status != ToolCallStatus::Failed {
@@ -1049,11 +1103,48 @@ fn has_reliable_old_text(old_text: Option<&str>) -> bool {
     matches!(old_text, Some(text) if text != FILE_DELETED_PLACEHOLDER)
 }
 
+fn is_update_fragment(diff: &Diff) -> bool {
+    diff.meta
+        .as_ref()
+        .and_then(|m| m.get("kind"))
+        .and_then(|v| v.as_str())
+        == Some("update")
+}
+
+fn apply_fragments(
+    source: &str,
+    fragments: &[&AiFileDiffPayload],
+    reverse: bool,
+) -> Option<String> {
+    let mut result = String::new();
+    let mut cursor = 0;
+    for fragment in fragments {
+        let old = fragment.old_text.as_deref()?;
+        let new = fragment.new_text.as_deref()?;
+        let (needle, replacement) = if reverse { (new, old) } else { (old, new) };
+        if needle.is_empty() || old == new {
+            return None;
+        }
+        let index = source.find(needle)?;
+        if index < cursor || source.rfind(needle)? != index {
+            return None;
+        }
+        result.push_str(&source[cursor..index]);
+        result.push_str(replacement);
+        cursor = index + needle.len();
+    }
+    result.push_str(&source[cursor..]);
+    Some(result)
+}
+
 fn classify_diff_kind(
     diff: &Diff,
     raw_input: Option<&serde_json::Value>,
     previous_path: Option<&String>,
 ) -> &'static str {
+    if is_update_fragment(diff) {
+        return "update";
+    }
     if previous_path.is_some() {
         return "move";
     }
@@ -1087,12 +1178,13 @@ fn map_diff_payload(
     let text_changed = old_text
         .map(|text| text != diff.new_text)
         .unwrap_or(!diff.new_text.is_empty());
-    let reversible = match kind {
-        "add" => true,
-        "delete" | "update" => has_reliable_old_text(old_text),
-        "move" => previous_path.is_some() && (!text_changed || has_reliable_old_text(old_text)),
-        _ => false,
-    };
+    let reversible = !is_update_fragment(diff)
+        && match kind {
+            "add" => true,
+            "delete" | "update" => has_reliable_old_text(old_text),
+            "move" => previous_path.is_some() && (!text_changed || has_reliable_old_text(old_text)),
+            _ => false,
+        };
 
     AiFileDiffPayload {
         path: to_display_path(&diff.path, cwd),
@@ -1133,6 +1225,31 @@ mod tests {
             .as_nanos();
         let counter = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!("neverwrite-tool-diffs-{suffix}-{counter}"))
+    }
+
+    #[test]
+    fn codex_fragments_need_a_unique_snapshot_before_rollback() {
+        let state = ToolDiffState::default();
+        let call = ToolCall::new(ToolCallId::from("patch"), "Edit files").content(
+            [("one", "ONE"), ("two", "TWO")]
+                .into_iter()
+                .map(|(old, new)| {
+                    ToolCallContent::Diff(Diff::new("a.md", new).old_text(old).meta(
+                        Meta::from_iter([("kind".into(), serde_json::json!("update"))]),
+                    ))
+                })
+                .collect::<Vec<_>>(),
+        );
+        state.register_file_baseline("s", "a.md", "one one two".into());
+        assert!(state
+            .normalized_diffs_for_tool_call("s", &call)
+            .iter()
+            .all(|d| !d.reversible));
+        state.register_file_baseline("s", "a.md", "a one and two!".into());
+        let diffs = state.normalized_diffs_for_tool_call("s", &call);
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].new_text.as_deref(), Some("a ONE and TWO!"));
+        assert!(diffs[0].reversible);
     }
 
     #[test]
