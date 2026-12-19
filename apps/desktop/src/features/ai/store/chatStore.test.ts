@@ -20428,8 +20428,14 @@ describe("chatStore", () => {
             runtimeState: "live" as const,
             status: "streaming" as const,
             subagentState: "running",
+            vaultPath: "/vault",
         };
-        useChatStore.setState({ sessionsById: { [child.sessionId]: child } });
+        useVaultStore.setState({ vaultPath: "/vault" });
+        useChatStore.setState({
+            sessionsById: { [child.sessionId]: child },
+            sessionOrder: [child.sessionId],
+            activeSessionId: child.sessionId,
+        });
         invokeMock.mockClear();
         await useChatStore.getState().stopStreaming(child.sessionId);
         expect(invokeMock).not.toHaveBeenCalled();
