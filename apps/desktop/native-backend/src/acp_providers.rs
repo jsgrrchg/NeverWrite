@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use agent_client_protocol::{Agent, ConnectionTo, Error};
+use agent_client_protocol::{v1::ConnectionTo, Agent, Error};
 use agent_client_protocol_schema::v1::{
     DisableProviderRequest, InitializeResponse, ListProvidersRequest, LlmProtocol, Meta,
     ProviderInfo, SetProviderRequest,
@@ -98,8 +98,8 @@ fn build_set_main_provider_request(
     validate_base_url(&base_url)?;
     validate_vertex_configuration(&api_type, vertex.as_ref())?;
 
-    let mut request =
-        SetProviderRequest::new(MAIN_PROVIDER_ID, api_type, base_url).headers(headers);
+    let mut request = SetProviderRequest::new(MAIN_PROVIDER_ID, api_type, base_url)
+        .headers(headers.into_iter().collect());
     if let Some(vertex) = vertex {
         request = request.meta(vertex_meta(vertex));
     }
@@ -246,7 +246,7 @@ mod tests {
             })
         );
 
-        let response = <ListProvidersResponse as JsonRpcResponse>::from_value(
+        let response = <ListProvidersResponse as JsonRpcResponse>::from_json(
             PROVIDERS_LIST_METHOD,
             json!({
                 "providers": [{
@@ -280,12 +280,12 @@ mod tests {
 
         assert_eq!(untyped.method, PROVIDERS_DISABLE_METHOD);
         assert_eq!(untyped.params, json!({ "providerId": "main" }));
-        <DisableProviderResponse as JsonRpcResponse>::from_value(
+        <DisableProviderResponse as JsonRpcResponse>::from_json(
             PROVIDERS_DISABLE_METHOD,
             json!({}),
         )
         .expect("empty disable response should deserialize");
-        <SetProviderResponse as JsonRpcResponse>::from_value(PROVIDERS_SET_METHOD, json!({}))
+        <SetProviderResponse as JsonRpcResponse>::from_json(PROVIDERS_SET_METHOD, json!({}))
             .expect("empty set response should deserialize");
     }
 

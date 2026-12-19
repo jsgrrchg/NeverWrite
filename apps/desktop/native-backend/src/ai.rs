@@ -9,7 +9,8 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::schema::{
     AuthenticateRequest, AvailableCommand, AvailableCommandInput, AvailableCommandsUpdate,
     CancelNotification, ClientCapabilities, CompleteElicitationNotification, ContentBlock,
     ContentChunk, CreateElicitationRequest, CreateElicitationResponse, ElicitationAcceptAction,
@@ -26,8 +27,7 @@ use agent_client_protocol::schema::v1::{
     SetSessionModeRequest, TextResourceContents, ToolCall, ToolCallContent, ToolCallStatus,
     ToolCallUpdate, ToolKind,
 };
-use agent_client_protocol::schema::ProtocolVersion;
-use agent_client_protocol::{Agent, ByteStreams, Client, ConnectionTo};
+use agent_client_protocol::{v1::ConnectionTo, Agent, ByteStreams, Client};
 use agent_client_protocol_schema::v1::LlmProtocol;
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use neverwrite_ai::{
@@ -4731,7 +4731,7 @@ async fn run_acp_auth_inner(
     let transport = ByteStreams::new(stdin.compat_write(), stdout.compat());
 
     let result = Client
-        .builder()
+        .v1()
         .name("neverwrite")
         .connect_with(transport, async move |connection: ConnectionTo<Agent>| {
             let auth_result = tokio::select! {
@@ -4992,7 +4992,7 @@ async fn run_acp_actor_inner(
     let created_tx_for_capability_error = created_tx.clone();
 
     let result = Client
-        .builder()
+        .v1()
         .name("neverwrite")
         .on_receive_request(
             {
@@ -7702,11 +7702,19 @@ fn resolve_base_acp_command(runtime_id: &str, setup: &RuntimeSetupState) -> Reso
 
     if runtime_id == CODEX_RUNTIME_ID {
         if std::env::var_os("NEVERWRITE_CODEX_NPM").is_some() {
-            if let Some(target) = claude_dependency_target(std::env::consts::OS, std::env::consts::ARCH) {
+            if let Some(target) =
+                claude_dependency_target(std::env::consts::OS, std::env::consts::ARCH)
+            {
                 let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("../.cache/codex-runtime").join(target).join("dist/index.js");
+                    .join("../.cache/codex-runtime")
+                    .join(target)
+                    .join("dist/index.js");
                 if entry.is_file() {
-                    return codex_node_command(PathBuf::from("node"), entry, AiRuntimeBinarySource::Vendor);
+                    return codex_node_command(
+                        PathBuf::from("node"),
+                        entry,
+                        AiRuntimeBinarySource::Vendor,
+                    );
                 }
             }
         }
@@ -7777,7 +7785,11 @@ fn resolve_base_acp_command(runtime_id: &str, setup: &RuntimeSetupState) -> Reso
     }
 }
 
-fn codex_node_command(node: PathBuf, entry: PathBuf, source: AiRuntimeBinarySource) -> ResolvedAcpCommand {
+fn codex_node_command(
+    node: PathBuf,
+    entry: PathBuf,
+    source: AiRuntimeBinarySource,
+) -> ResolvedAcpCommand {
     ResolvedAcpCommand {
         display: Some(entry.display().to_string()),
         program: Some(node),
@@ -7791,9 +7803,15 @@ fn resolve_packaged_acp_command(runtime_id: &str) -> Option<ResolvedAcpCommand> 
     match runtime_id {
         CODEX_RUNTIME_ID => {
             let entry = resource_dir.join("embedded/codex-acp/dist/index.js");
-            let node = resource_dir.join("embedded/node/bin").join(runtime_binary_name("node"));
+            let node = resource_dir
+                .join("embedded/node/bin")
+                .join(runtime_binary_name("node"));
             if entry.is_file() && node.is_file() {
-                return Some(codex_node_command(node, entry, AiRuntimeBinarySource::Bundled));
+                return Some(codex_node_command(
+                    node,
+                    entry,
+                    AiRuntimeBinarySource::Bundled,
+                ));
             }
             let binary = resource_dir
                 .join("binaries")
@@ -10709,7 +10727,7 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::schema::v1::{
+    use agent_client_protocol::v1::schema::{
         AgentCapabilities, AuthMethod, AuthMethodAgent, AvailableCommandInput,
         AvailableCommandsUpdate, BooleanPropertySchema, CompleteElicitationNotification,
         ConfigOptionUpdate, Content, ElicitationFormMode, ElicitationSchema,
@@ -12660,7 +12678,9 @@ mod tests {
                 let mut meta = subagent_session_created_meta();
                 meta.insert(CODEX_ACP_PARENT_THREAD_ID_KEY.into(), json!(parent));
                 meta.insert(CODEX_ACP_CHILD_THREAD_ID_KEY.into(), json!(child));
-                let session = client.create_subagent_session_from_meta(child, Some(&meta)).unwrap();
+                let session = client
+                    .create_subagent_session_from_meta(child, Some(&meta))
+                    .unwrap();
                 assert_eq!(session.parent_session_id.as_deref(), Some(parent));
             }
         }
