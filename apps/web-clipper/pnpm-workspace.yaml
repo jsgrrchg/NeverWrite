@@ -3,9 +3,10 @@ packages:
 
 overrides:
     brace-expansion: 1.1.16
+    css-what: 8.1.0
     esbuild: 0.28.1
     node-notifier>uuid: 11.1.1
     shell-quote: 1.9.0
     source-map-js: 1.2.2
-    vite: 8.3.5
-    ws: ^8.20.1
+    vite: 8.4.4
+    ws: 8.23.2
