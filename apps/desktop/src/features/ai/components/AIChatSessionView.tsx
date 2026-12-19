@@ -41,6 +41,7 @@ import {
     REMOVED_GEMINI_ACP_COMPOSER_MESSAGE,
     useChatStore,
 } from "../store/chatStore";
+import { openChatSessionInWorkspace } from "../chatPaneMovement";
 import { AIChatMessageList } from "./AIChatMessageList";
 import { AIChatComposer } from "./AIChatComposer";
 import { AIChatContextBar } from "./AIChatContextBar";
@@ -1062,8 +1063,14 @@ export function AIChatSessionView({
                     </div>
                 )}
                 {isSubagent ? (
-                    <span
-                        className="max-w-[45%] truncate rounded px-1.5 py-0.5 text-[10px]"
+                    <button
+                        type="button"
+                        disabled={!parentSession}
+                        aria-label={parentTitle ? `Open parent chat ${parentTitle}` : "Parent chat unavailable"}
+                        onClick={() => {
+                            if (parentSession) openChatSessionInWorkspace(parentSession.sessionId);
+                        }}
+                        className="no-drag max-w-[45%] truncate rounded px-1.5 py-0.5 text-[10px] enabled:hover:underline"
                         title={
                             parentTitle
                                 ? `Subagent of ${parentTitle}`
@@ -1078,7 +1085,7 @@ export function AIChatSessionView({
                         {parentTitle
                             ? `Subagent of ${parentTitle}`
                             : "Subagent"}
-                    </span>
+                    </button>
                 ) : null}
                 {!isSubagent && editingKey !== sessionId ? (
                     <button
@@ -1279,7 +1286,6 @@ export function AIChatSessionView({
                                     {!isClosedSubagent && session?.subagentBackgroundCount
                                         ? ` · ${session.subagentBackgroundCount} in background`
                                         : ""}
-                                    {parentTitle ? " · " + parentTitle : ""}
                                 </span>
                                 {session?.canCancelSubagent && !isClosedSubagent && session.runtimeState === "live" &&
                                     (session.subagentState === "running" || session.subagentState === "requires_action") && (

@@ -217,6 +217,30 @@ describe("AIChatSessionView", () => {
         expect(useEditorStore.getState().panes.every(pane => pane.tabs.length === 0)).toBe(true);
     });
 
+    it("shows a read-only Codex child with scoped cancellation and a link to its parent", () => {
+        const parent = createSession("parent", "Parent task");
+        const child = {
+            ...createSession("worker", "Tests"),
+            parentSessionId: parent.sessionId,
+            subagentState: "running",
+            canCancelSubagent: true,
+        };
+        useChatStore.setState({
+            sessionsById: { parent, worker: child },
+            sessionOrder: ["parent", "worker"],
+        });
+        renderComponent(<AIChatSessionView sessionId="worker" focused />);
+        expect(screen.queryByTestId("chat-composer")).toBeNull();
+        expect(screen.getByRole("button", { name: "Stop subagent" })).toBeEnabled();
+        act(() => useChatStore.setState({
+            sessionsById: { parent, worker: { ...child, subagentState: "idle", subagentBackgroundCount: 1 } },
+        }));
+        expect(screen.queryByRole("button", { name: "Stop subagent" })).toBeNull();
+        expect(screen.getByText("Idle · 1 in background")).toBeInTheDocument();
+        fireEvent.click(screen.getByRole("button", { name: "Open parent chat Parent task" }));
+        expect(useChatTabsStore.getState().view).toMatchObject({ mode: "conversation", sessionId: parent.sessionId });
+    });
+
     it("only makes the chat header draggable on macOS without swallowing title renames", () => {
         useChatStore.setState({
             sessionsById: {
