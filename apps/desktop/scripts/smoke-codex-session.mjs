@@ -19,6 +19,8 @@ let client;
 try {
     await fs.mkdir(vaultPath);
     await fs.mkdir(home);
+    await fs.mkdir(path.join(home, "prompts"));
+    await fs.writeFile(path.join(home, "prompts", "test-codex.md"), "Run $TOPIC");
     await fs.writeFile(
         path.join(home, "config.toml"),
         `model = "test-gpt-5.1-codex"
@@ -86,7 +88,8 @@ wire_api = "responses"
             "Codex result",
         );
     }
-    await runTurn(session.session_id, "Run code mode");
+    await runTurn(session.session_id, '/test-codex TOPIC="code mode"');
+    assert.match(JSON.stringify(mock.requests[0].input), /Run code mode/);
     assert.equal(mock.requests.length, 2);
     const args = {
         input: {

@@ -152,6 +152,12 @@ The parent session owns delegation. Child chats show activity, messages and
 permission requests. Use Stop subagent when the adapter advertises cancellation.
 An idle child can receive more work from its parent.
 
+The bundled adapter also supports local slash prompts from `$CODEX_HOME/prompts/*.md`
+(default `~/.codex/prompts`). A file named `draft.md` adds `/draft` unless the
+provider already advertises it. NeverWrite expands `$1` through `$9`, `$ARGUMENTS`
+and named arguments such as `$TOPIC` once when dispatching a turn. Use
+`/draft TOPIC="chapter one"` for a value containing spaces.
+
 ### Claude
 
 Use one of:

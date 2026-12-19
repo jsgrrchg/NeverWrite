@@ -158,6 +158,7 @@ pub(super) struct Turns {
     // v2 acknowledges insertion before the turn ends. Only idle ends a turn.
     pending: Mutex<HashMap<String, String>>,
     replaying: Option<String>,
+    prompts: codex_prompts::Prompts,
 }
 
 impl Turns {
@@ -232,9 +233,13 @@ impl Turns {
                 *update = json!({"sessionUpdate":"plan","entries":update["plan"]["entries"]});
             }
             Some("tool_call_update") => normalize_tool(update),
+            Some("available_commands_update") => {
+                if !client.is_child_session(&id) {
+                    self.prompts.merge(&mut update["availableCommands"]);
+                }
+            }
             Some(
-                "available_commands_update"
-                | "agent_message_chunk"
+                "agent_message_chunk"
                 | "agent_thought_chunk"
                 | "user_message_chunk"
                 | "session_info_update"
@@ -273,6 +278,7 @@ pub(super) async fn run(
     mut child: tokio::process::Child,
 ) -> AcpResult<()> {
     let turns = Arc::new(Turns {
+        prompts: codex_prompts::Prompts::new(&spec.env),
         replaying: match &mode {
             AcpSessionStartMode::Load { session_id, .. } => Some(session_id.clone()),
             _ => None,
@@ -437,7 +443,9 @@ pub(super) async fn run(
             },
         );
         let _ = created.send(Ok(session));
-        if let Ok(update) = decode(json!({"availableCommands":available})) {
+        let mut catalog = json!(available);
+        turns.prompts.merge(&mut catalog);
+        if let Ok(update) = decode(json!({"availableCommands":catalog})) {
             client.emit(
                 AI_AVAILABLE_COMMANDS_UPDATED_EVENT,
                 map_available_commands_update(&id, update),
@@ -451,9 +459,13 @@ pub(super) async fn run(
             match command {
                 Some(AcpCommand::Prompt {
                     session_id,
-                    prompt,
+                    mut prompt,
                     response_tx,
                 }) => {
+                    if let Err(error) = turns.prompts.expand(&mut prompt) {
+                        let _ = response_tx.send(Err(error));
+                        continue;
+                    }
                     let blocks = decode(json!(prompt))?;
                     if turns.pending.lock().unwrap().contains_key(&session_id) {
                         let _ = response_tx.send(Err("A Codex turn is already active".into()));
