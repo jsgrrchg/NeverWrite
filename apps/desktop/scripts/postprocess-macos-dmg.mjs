@@ -120,20 +120,13 @@ function assertElectronFrameworkBinary(appPath) {
 }
 
 function assertCodexRuntimeSignatures(appPath) {
-    const binariesDir = path.join(
-        appPath,
-        "Contents",
-        "Resources",
-        "native-backend",
-        "binaries",
-    );
-    for (const binaryName of ["codex-acp", "codex-code-mode-host"]) {
-        run("codesign", [
-            "--verify",
-            "--strict",
-            "--verbose=2",
-            path.join(binariesDir, binaryName),
-        ]);
+    const packages = path.join(appPath, "Contents/Resources/native-backend/embedded/codex-acp/node_modules/@openai");
+    const native = fs.readdirSync(packages).filter(name => name.startsWith("codex-darwin-"));
+    if (!native.length) throw Error("Missing Codex macOS binaries");
+    for (const name of native) {
+        const triple = name.endsWith("arm64") ? "aarch64-apple-darwin" : "x86_64-apple-darwin";
+        for (const command of ["codex", "codex-code-mode-host"])
+            run("codesign", ["--verify","--strict","--verbose=2",path.join(packages,name,"vendor",triple,"bin",command)]);
     }
 }
 

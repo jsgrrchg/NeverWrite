@@ -12,7 +12,6 @@ on:
             - apps/desktop/scripts/**
             - apps/desktop/src-electron/**
             - apps/desktop/native-backend/**
-            - vendor/codex-acp/**
             - apps/desktop/runtimes/claude/**
             - rust-toolchain.toml
             - .github/workflows/electron-package-smoke.yml
@@ -56,6 +55,7 @@ jobs:
                   cache-dependency-path: |
                       apps/desktop/package-lock.json
                       apps/desktop/runtimes/claude/package-lock.json
+                      apps/desktop/runtimes/codex/package-lock.json
                       apps/desktop/runtimes/pi/package-lock.json
             - name: Install preparation tools
               working-directory: apps/desktop
@@ -91,6 +91,7 @@ jobs:
                   cache-dependency-path: |
                       apps/desktop/package-lock.json
                       apps/desktop/runtimes/claude/package-lock.json
+                      apps/desktop/runtimes/codex/package-lock.json
                       apps/desktop/runtimes/pi/package-lock.json
 
             - name: Setup Rust toolchain
@@ -105,35 +106,15 @@ jobs:
               working-directory: apps/desktop
               run: npm ci
 
-            - name: Test vendored PTY process lifecycle
-              shell: bash
-              run: |
-                  # The high-stdio regression test opens more than 10,240 FDs.
-                  # Its setrlimit call does not raise Darwin's kernel ceilings.
-                  if (( $(sysctl -n kern.maxfiles) < 131072 )); then
-                    sudo sysctl -w kern.maxfiles=131072
-                  fi
-                  if (( $(sysctl -n kern.maxfilesperproc) < 32768 )); then
-                    sudo sysctl -w kern.maxfilesperproc=32768
-                  fi
-
-                  # Keep the shell limit in the same step so Cargo inherits it.
-                  soft_limit="$(ulimit -S -n)"
-                  if [[ "$soft_limit" != "unlimited" ]] && (( soft_limit < 16384 )); then
-                    ulimit -S -n 16384
-                  fi
-                  sysctl kern.maxfiles kern.maxfilesperproc
-                  echo "Open-file limits: soft=$(ulimit -S -n), hard=$(ulimit -H -n)"
-
-                  cargo test --locked --manifest-path vendor/codex-acp/Cargo.toml -p codex-utils-pty
+            - name: Test published Codex ACP package
+              working-directory: apps/desktop
+              run: npm run codex:prepare && npm run test:codex-runtime
 
             - name: Build target-specific sidecars
               shell: bash
               run: |
                   cargo build -p neverwrite-native-backend --quiet --release --target aarch64-apple-darwin
                   cargo build -p neverwrite-native-backend --quiet --release --target x86_64-apple-darwin
-                  node apps/desktop/scripts/run-with-codex-v8.mjs --target aarch64-apple-darwin --require-verified-artifacts -- cargo build --quiet --locked --manifest-path vendor/codex-acp/Cargo.toml --release --target aarch64-apple-darwin --bins
-                  node apps/desktop/scripts/run-with-codex-v8.mjs --target x86_64-apple-darwin --require-verified-artifacts -- cargo build --quiet --locked --manifest-path vendor/codex-acp/Cargo.toml --release --target x86_64-apple-darwin --bins
 
             - name: Download embedded Node runtimes
               shell: bash
@@ -157,10 +138,6 @@ jobs:
               run: |
                   echo "NEVERWRITE_NATIVE_BACKEND_BUNDLE_BIN_ARM64=$GITHUB_WORKSPACE/target/aarch64-apple-darwin/release/neverwrite-native-backend" >> "$GITHUB_ENV"
                   echo "NEVERWRITE_NATIVE_BACKEND_BUNDLE_BIN_X64=$GITHUB_WORKSPACE/target/x86_64-apple-darwin/release/neverwrite-native-backend" >> "$GITHUB_ENV"
-                  echo "NEVERWRITE_CODEX_ACP_BUNDLE_BIN_ARM64=$GITHUB_WORKSPACE/vendor/codex-acp/target/aarch64-apple-darwin/release/codex-acp" >> "$GITHUB_ENV"
-                  echo "NEVERWRITE_CODEX_ACP_BUNDLE_BIN_X64=$GITHUB_WORKSPACE/vendor/codex-acp/target/x86_64-apple-darwin/release/codex-acp" >> "$GITHUB_ENV"
-                  echo "NEVERWRITE_CODEX_CODE_MODE_HOST_BUNDLE_BIN_ARM64=$GITHUB_WORKSPACE/vendor/codex-acp/target/aarch64-apple-darwin/release/codex-code-mode-host" >> "$GITHUB_ENV"
-                  echo "NEVERWRITE_CODEX_CODE_MODE_HOST_BUNDLE_BIN_X64=$GITHUB_WORKSPACE/vendor/codex-acp/target/x86_64-apple-darwin/release/codex-code-mode-host" >> "$GITHUB_ENV"
 
             - name: Package unsigned Electron app
               working-directory: apps/desktop
@@ -214,8 +191,6 @@ jobs:
                   }
 
                   verify_universal "$APP_PATH/Contents/Resources/native-backend/neverwrite-native-backend"
-                  verify_universal "$APP_PATH/Contents/Resources/native-backend/binaries/codex-acp"
-                  verify_universal "$APP_PATH/Contents/Resources/native-backend/binaries/codex-code-mode-host"
                   verify_universal "$APP_PATH/Contents/Resources/native-backend/embedded/node/bin/node"
                   tar -czf "$RUNNER_TEMP/claude-universal.tgz" -C "$APP_PATH/Contents/Resources/native-backend" embedded/node embedded/claude-agent-acp
 
@@ -279,6 +254,7 @@ jobs:
                   cache-dependency-path: |
                       apps/desktop/package-lock.json
                       apps/desktop/runtimes/claude/package-lock.json
+                      apps/desktop/runtimes/codex/package-lock.json
                       apps/desktop/runtimes/pi/package-lock.json
 
             - name: Setup Rust toolchain
@@ -289,24 +265,18 @@ jobs:
             - name: Cache Rust build outputs
               uses: Swatinem/rust-cache@v2
 
-            - name: Test vendored PTY process lifecycle
-              shell: pwsh
-              # Match upstream's Windows CI exception for unreliable ConPTY Ctrl-C
-              # delivery. Keep the test available for interactive Windows runs.
-              # https://github.com/openai/codex/blob/6aaac694803004a63c6f393d153c96d22521a6b9/.bazelrc#L176-L178
-              run: >-
-                  cargo test --locked --manifest-path vendor/codex-acp/Cargo.toml -p codex-utils-pty
-                  -- --skip tests::windows_tests::conpty_ctrl_c_interrupts_powershell_foreground_child
-
             - name: Install desktop dependencies
               working-directory: apps/desktop
               run: npm ci
+
+            - name: Test published Codex ACP package
+              working-directory: apps/desktop
+              run: npm run codex:prepare && npm run test:codex-runtime
 
             - name: Build target-specific sidecars
               shell: bash
               run: |
                   cargo build -p neverwrite-native-backend --quiet --release --target ${{ matrix.target }}
-                  node apps/desktop/scripts/run-with-codex-v8.mjs --target ${{ matrix.target }} --require-verified-artifacts -- cargo build --quiet --locked --manifest-path vendor/codex-acp/Cargo.toml --release --target ${{ matrix.target }} --bins
 
             - name: Download embedded Node runtime
               shell: bash
@@ -324,11 +294,7 @@ jobs:
               shell: bash
               run: |
                   NATIVE_BACKEND_BIN="$GITHUB_WORKSPACE/target/${{ matrix.target }}/release/neverwrite-native-backend.exe"
-                  CODEX_BIN="$GITHUB_WORKSPACE/vendor/codex-acp/target/${{ matrix.target }}/release/codex-acp.exe"
-                  CODEX_CODE_MODE_HOST_BIN="$GITHUB_WORKSPACE/vendor/codex-acp/target/${{ matrix.target }}/release/codex-code-mode-host.exe"
                   echo "NEVERWRITE_NATIVE_BACKEND_BUNDLE_BIN=$NATIVE_BACKEND_BIN" >> "$GITHUB_ENV"
-                  echo "NEVERWRITE_CODEX_ACP_BUNDLE_BIN=$CODEX_BIN" >> "$GITHUB_ENV"
-                  echo "NEVERWRITE_CODEX_CODE_MODE_HOST_BUNDLE_BIN=$CODEX_CODE_MODE_HOST_BIN" >> "$GITHUB_ENV"
 
             - name: Package unsigned Electron app
               working-directory: apps/desktop
@@ -345,8 +311,8 @@ jobs:
             - name: Verify packaged Codex runtime files
               shell: pwsh
               run: |
-                  foreach ($binaryName in @('codex-acp.exe', 'codex-code-mode-host.exe')) {
-                    $pathPattern = '[\\/]resources[\\/]native-backend[\\/]binaries[\\/]' + [regex]::Escape($binaryName) + '$'
+                  foreach ($binaryName in @('codex.exe', 'codex-code-mode-host.exe')) {
+                    $pathPattern = '[\\/]resources[\\/]native-backend[\\/]embedded[\\/]codex-acp[\\/].*[\\/]bin[\\/]' + [regex]::Escape($binaryName) + '$'
                     $packagedBinaries = @(Get-ChildItem -LiteralPath $env:NEVERWRITE_ELECTRON_OUTPUT_DIR -Recurse -File -Filter $binaryName -ErrorAction Stop |
                       Where-Object { $_.FullName -match $pathPattern })
                     if ($packagedBinaries.Count -ne 1) {
@@ -382,6 +348,7 @@ jobs:
                   cache-dependency-path: |
                       apps/desktop/package-lock.json
                       apps/desktop/runtimes/claude/package-lock.json
+                      apps/desktop/runtimes/codex/package-lock.json
                       apps/desktop/runtimes/pi/package-lock.json
 
             - name: Setup Rust toolchain
@@ -431,32 +398,20 @@ jobs:
               working-directory: apps/desktop
               run: npm ci
 
-            - name: Test vendored PTY process lifecycle
-              if: matrix.arch == 'x64'
-              shell: bash
-              run: cargo test --locked --manifest-path vendor/codex-acp/Cargo.toml -p codex-utils-pty
+            - name: Test published Codex ACP package
+              working-directory: apps/desktop
+              run: npm run codex:prepare && npm run test:codex-runtime
 
             - name: Build target-specific sidecars
               shell: bash
               run: |
                   cargo build -p neverwrite-native-backend --quiet --release --target ${{ matrix.target }}
-                  node apps/desktop/scripts/run-with-codex-v8.mjs --target ${{ matrix.target }} --require-verified-artifacts -- cargo build --quiet --locked --manifest-path vendor/codex-acp/Cargo.toml --release --target ${{ matrix.target }} --bins
-
-            - name: Test vendored Codex product contracts
-              if: matrix.arch == 'x64'
-              shell: bash
-              run: |
-                  node apps/desktop/scripts/run-with-codex-v8.mjs --target ${{ matrix.target }} --require-verified-artifacts -- cargo test --locked --manifest-path vendor/codex-acp/Cargo.toml --release --target ${{ matrix.target }} --lib --test code_mode_host_smoke
 
             - name: Export sidecar environment
               shell: bash
               run: |
                   NATIVE_BACKEND_BIN="$GITHUB_WORKSPACE/target/${{ matrix.target }}/release/neverwrite-native-backend"
-                  CODEX_BIN="$GITHUB_WORKSPACE/vendor/codex-acp/target/${{ matrix.target }}/release/codex-acp"
-                  CODEX_CODE_MODE_HOST_BIN="$GITHUB_WORKSPACE/vendor/codex-acp/target/${{ matrix.target }}/release/codex-code-mode-host"
                   echo "NEVERWRITE_NATIVE_BACKEND_BUNDLE_BIN=$NATIVE_BACKEND_BIN" >> "$GITHUB_ENV"
-                  echo "NEVERWRITE_CODEX_ACP_BUNDLE_BIN=$CODEX_BIN" >> "$GITHUB_ENV"
-                  echo "NEVERWRITE_CODEX_CODE_MODE_HOST_BUNDLE_BIN=$CODEX_CODE_MODE_HOST_BIN" >> "$GITHUB_ENV"
 
             - name: Package unsigned Electron app
               working-directory: apps/desktop
@@ -486,8 +441,8 @@ jobs:
               env:
                   NEVERWRITE_ELECTRON_OUTPUT_DIR: ${{ runner.temp }}/electron-dist
               run: |
-                  for binary in codex-acp codex-code-mode-host; do
-                    mapfile -t matches < <(find "$NEVERWRITE_ELECTRON_OUTPUT_DIR" -type f -path "*/resources/native-backend/binaries/$binary")
+                  for binary in codex codex-code-mode-host; do
+                    mapfile -t matches < <(find "$NEVERWRITE_ELECTRON_OUTPUT_DIR" -type f -path "*/resources/native-backend/embedded/codex-acp/node_modules/@openai/codex-linux-*/vendor/*/bin/$binary")
                     if [[ "${#matches[@]}" -ne 1 ]]; then
                       echo "Expected one packaged $binary, found ${#matches[@]}." >&2
                       exit 1

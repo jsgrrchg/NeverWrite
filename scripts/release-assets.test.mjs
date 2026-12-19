@@ -56,7 +56,7 @@ test("validateStagedRuntimeResources checks bundled runtime staging inputs", () 
             validateStagedRuntimeResources(tempDir, "x86_64-pc-windows-msvc"),
         );
 
-        fs.rmSync(path.join(tempDir, "binaries", "codex-acp.exe"));
+        fs.rmSync(path.join(tempDir, "embedded", "codex-acp", "dist", "index.js"));
         assert.throws(
             () =>
                 validateStagedRuntimeResources(

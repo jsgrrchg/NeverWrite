@@ -117,52 +117,19 @@ function assertExecutableMode(stats, executablePath, description) {
     }
 }
 
-async function findCodeModeHostPath(sidecarPath) {
-    const hostName =
-        process.platform === "win32"
-            ? "codex-code-mode-host.exe"
-            : "codex-code-mode-host";
-    const hostPath = path.join(path.dirname(sidecarPath), "binaries", hostName);
-
-    let stats;
-    try {
-        stats = await fs.stat(hostPath);
-    } catch (error) {
-        if (error?.code === "ENOENT") {
-            throw new Error(`Packaged Codex code-mode host is missing: ${hostPath}`);
-        }
-        throw new Error(
-            `Could not inspect packaged Codex code-mode host: ${hostPath}`,
-            { cause: error },
-        );
-    }
-    if (!stats.isFile()) {
-        throw new Error(`Packaged Codex code-mode host is not a file: ${hostPath}`);
-    }
-    assertExecutableMode(stats, hostPath, "Codex code-mode host");
-    return hostPath;
-}
-
-async function findCodexAcpPath(sidecarPath) {
-    const acpName = process.platform === "win32" ? "codex-acp.exe" : "codex-acp";
-    const acpPath = path.join(path.dirname(sidecarPath), "binaries", acpName);
-
-    let stats;
-    try {
-        stats = await fs.stat(acpPath);
-    } catch (error) {
-        if (error?.code === "ENOENT") {
-            throw new Error(`Packaged Codex ACP runtime is missing: ${acpPath}`);
-        }
-        throw new Error(`Could not inspect packaged Codex ACP runtime: ${acpPath}`, {
-            cause: error,
-        });
-    }
-    if (!stats.isFile()) {
-        throw new Error(`Packaged Codex ACP runtime is not a file: ${acpPath}`);
-    }
-    assertExecutableMode(stats, acpPath, "Codex ACP runtime");
-    return acpPath;
+function codexPaths(sidecarPath) {
+    const embedded = path.join(path.dirname(sidecarPath), "embedded");
+    const root = path.join(embedded, "codex-acp");
+    const arch = process.arch === "arm64" ? "aarch64" : "x86_64";
+    const suffix = process.platform === "win32" ? "pc-windows-msvc"
+        : process.platform === "darwin" ? "apple-darwin" : "unknown-linux-musl";
+    const exe = process.platform === "win32" ? ".exe" : "";
+    return {
+        entry: path.join(root, "dist/index.js"),
+        node: path.join(embedded, "node/bin/node" + exe),
+        host: path.join(root,"node_modules/@openai",`codex-${process.platform}-${process.arch}`,"vendor",
+            arch + "-" + suffix,"bin","codex-code-mode-host" + exe),
+    };
 }
 
 function formatSse(events) {
@@ -346,8 +313,8 @@ async function startResponsesMock({ marker, expectedToolOutput, allowContinuatio
 }
 
 export class AcpClient {
-    constructor(executablePath, env) {
-        this.child = spawn(executablePath, [], {
+    constructor(executablePath, env, node = process.execPath) {
+        this.child = spawn(executablePath.endsWith(".js") ? node : executablePath, executablePath.endsWith(".js") ? [executablePath] : [], {
             stdio: ["pipe", "pipe", "pipe"],
             env,
         });
@@ -508,6 +475,11 @@ async function assertStandaloneHostProcess(parentPid, hostPath) {
     let observed = [];
     for (let attempt = 0; attempt < 20; attempt += 1) {
         observed = await directChildProcesses(parentPid);
+        let level = observed;
+        for (let depth = 0; depth < 3 && level.length; depth++) {
+            level = (await Promise.all(level.map(({pid}) => directChildProcesses(pid)))).flat();
+            observed.push(...level);
+        }
         const found = observed.some((processInfo) => {
             const command =
                 process.platform === "win32"
@@ -534,6 +506,7 @@ export async function runCodeModeTurn({
     marker,
     expectedToolOutput,
     requireStandaloneHost,
+    node,
     afterTurn,
 }) {
     const codexHome = await fs.mkdtemp(
@@ -553,9 +526,9 @@ export async function runCodeModeTurn({
         );
         client = new AcpClient(acpPath, {
             ...process.env,
-            CODEX_HOME: codexHome,
+            CODEX_HOME: codexHome, CODEX_PATH: "", OPENAI_API_KEY: "", CODEX_API_KEY: "",
             NEVERWRITE_PACKAGING_SMOKE_API_KEY: "neverwrite-packaging-smoke",
-        });
+        }, node);
 
         const initialized = await client.request("initialize", {
             protocolVersion: 1,
@@ -563,7 +536,7 @@ export async function runCodeModeTurn({
             clientInfo: { name: "NeverWrite packaging smoke", version: "0.0.0" },
         });
         if (
-            initialized?.agentInfo?.name !== "codex-acp" ||
+            !["codex-acp","@agentclientprotocol/codex-acp"].includes(initialized?.agentInfo?.name) ||
             initialized?.protocolVersion !== 1
         ) {
             throw new Error(
@@ -594,6 +567,7 @@ export async function runCodeModeTurn({
             );
         }
 
+        if (initialized.agentCapabilities?.sessionCapabilities?.title) await client.request("session/set_title", { sessionId, title: "Packaging smoke" });
         const prompt = await client.request("session/prompt", {
             sessionId,
             prompt: [
@@ -637,10 +611,11 @@ export async function runCodeModeTurn({
     }
 }
 
-async function smokeCodexAcpCodeMode(acpPath, hostPath) {
+async function smokeCodexAcpCodeMode(acpPath, hostPath, node) {
     const marker = "neverwrite_code_mode_packaged_smoke";
     await runCodeModeTurn({
         acpPath,
+        node,
         hostPath,
         marker,
         expectedToolOutput: (output) => output.includes(marker),
@@ -767,10 +742,8 @@ async function main() {
     }
 
     assertExecutableMode(stats, sidecarPath, "sidecar");
-    const codexAcpPath = await findCodexAcpPath(sidecarPath);
-    const codeModeHostPath = await findCodeModeHostPath(sidecarPath);
-    await smokeCodexAcpCodeMode(codexAcpPath, codeModeHostPath);
-    await smokeMissingCodeModeHostFailsClosed(codexAcpPath, codeModeHostPath);
+    const {entry: codexAcpPath, node, host: codeModeHostPath} = codexPaths(sidecarPath);
+    await smokeCodexAcpCodeMode(codexAcpPath, codeModeHostPath, node);
     await smokePing(sidecarPath);
     await smokeClaudeRuntime({
         runtimeRoot: path.join(path.dirname(sidecarPath), "embedded", "claude-agent-acp"),
@@ -782,7 +755,6 @@ async function main() {
     console.log(`Packaged Codex ACP completed a code-mode turn: ${codexAcpPath}`);
     console.log("Packaged Codex ACP preserved the inline image in its Responses request.");
     console.log(`Packaged Codex code-mode host executed JavaScript: ${codeModeHostPath}`);
-    console.log("Packaged Codex ACP failed closed with a missing code-mode host.");
     console.log(`Packaged native backend sidecar responded to ping: ${sidecarPath}`);
 }
 

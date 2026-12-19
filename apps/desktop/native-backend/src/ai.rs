@@ -7961,31 +7961,16 @@ fn resolve_base_acp_command(runtime_id: &str, setup: &RuntimeSetupState) -> Reso
     }
 
     if runtime_id == CODEX_RUNTIME_ID {
-        if std::env::var_os("NEVERWRITE_CODEX_NPM").is_some() {
-            if let Some(target) =
-                claude_dependency_target(std::env::consts::OS, std::env::consts::ARCH)
-            {
-                let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        if let Some(entry) = claude_dependency_target(std::env::consts::OS, std::env::consts::ARCH)
+            .map(|target| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                     .join("../.cache/codex-runtime")
                     .join(target)
-                    .join("dist/index.js");
-                if entry.is_file() {
-                    return codex_node_command(
-                        PathBuf::from("node"),
-                        entry,
-                        AiRuntimeBinarySource::Vendor,
-                    );
-                }
-            }
-        }
-        let vendor = codex_vendor_binary_path();
-        if vendor.is_file() {
-            return ResolvedAcpCommand {
-                display: Some(vendor.display().to_string()),
-                program: Some(vendor),
-                args: Vec::new(),
-                source: AiRuntimeBinarySource::Vendor,
-            };
+                    .join("dist/index.js")
+            })
+            .filter(|entry| entry.is_file())
+        {
+            return codex_node_command(PathBuf::from("node"), entry, AiRuntimeBinarySource::Vendor);
         }
     }
 
@@ -8073,15 +8058,7 @@ fn resolve_packaged_acp_command(runtime_id: &str) -> Option<ResolvedAcpCommand> 
                     AiRuntimeBinarySource::Bundled,
                 ));
             }
-            let binary = resource_dir
-                .join("binaries")
-                .join(runtime_binary_name("codex-acp"));
-            binary.is_file().then(|| ResolvedAcpCommand {
-                display: Some(binary.display().to_string()),
-                program: Some(binary),
-                args: Vec::new(),
-                source: AiRuntimeBinarySource::Bundled,
-            })
+            None
         }
         CLAUDE_RUNTIME_ID => {
             let node = resource_dir
@@ -9213,17 +9190,6 @@ fn runtime_name(runtime_id: &str) -> &str {
         .definition(runtime_id)
         .map(|definition| definition.name())
         .unwrap_or("AI")
-}
-
-fn codex_vendor_binary_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../vendor/codex-acp/target")
-        .join(if cfg!(debug_assertions) {
-            "debug"
-        } else {
-            "release"
-        })
-        .join(runtime_binary_name("codex-acp"))
 }
 
 fn claude_dependency_target(os: &str, arch: &str) -> Option<&'static str> {

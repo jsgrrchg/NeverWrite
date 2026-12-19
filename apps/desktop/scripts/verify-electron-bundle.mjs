@@ -1,3 +1,4 @@
+import { validateCodexRuntime } from "./codex-runtime.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -9,9 +10,9 @@ export const REQUIRED_RESOURCE_PATHS = {
     darwin: [
         "icons/icon.png",
         "native-backend/neverwrite-native-backend",
-        "native-backend/binaries/codex-acp",
-        "native-backend/binaries/codex-code-mode-host",
         "native-backend/embedded/node/bin/node",
+        "native-backend/embedded/codex-acp/dist/index.js",
+        "native-backend/embedded/codex-acp/node_modules/@openai/codex/bin/codex.js",
         "native-backend/embedded/claude-agent-acp/dist/index.js",
         "native-backend/embedded/claude-agent-acp/node_modules/@agentclientprotocol/sdk/package.json",
         "native-backend/embedded/claude-agent-acp/node_modules/@anthropic-ai/claude-agent-sdk/package.json",
@@ -24,9 +25,9 @@ export const REQUIRED_RESOURCE_PATHS = {
     win32: [
         "icons/icon.ico",
         "native-backend/neverwrite-native-backend.exe",
-        "native-backend/binaries/codex-acp.exe",
-        "native-backend/binaries/codex-code-mode-host.exe",
         "native-backend/embedded/node/bin/node.exe",
+        "native-backend/embedded/codex-acp/dist/index.js",
+        "native-backend/embedded/codex-acp/node_modules/@openai/codex/bin/codex.js",
         "native-backend/embedded/claude-agent-acp/dist/index.js",
         "native-backend/embedded/claude-agent-acp/node_modules/@agentclientprotocol/sdk/package.json",
         "native-backend/embedded/claude-agent-acp/node_modules/@anthropic-ai/claude-agent-sdk/package.json",
@@ -39,9 +40,9 @@ export const REQUIRED_RESOURCE_PATHS = {
     linux: [
         "icons/icon.png",
         "native-backend/neverwrite-native-backend",
-        "native-backend/binaries/codex-acp",
-        "native-backend/binaries/codex-code-mode-host",
         "native-backend/embedded/node/bin/node",
+        "native-backend/embedded/codex-acp/dist/index.js",
+        "native-backend/embedded/codex-acp/node_modules/@openai/codex/bin/codex.js",
         "native-backend/embedded/claude-agent-acp/dist/index.js",
         "native-backend/embedded/claude-agent-acp/node_modules/@agentclientprotocol/sdk/package.json",
         "native-backend/embedded/claude-agent-acp/node_modules/@anthropic-ai/claude-agent-sdk/package.json",
@@ -159,10 +160,6 @@ function isExecutableResource(relativePath) {
     return (
         relativePath.endsWith("neverwrite-native-backend") ||
         relativePath.endsWith("neverwrite-native-backend.exe") ||
-        relativePath.endsWith("/codex-acp") ||
-        relativePath.endsWith("/codex-acp.exe") ||
-        relativePath.endsWith("/codex-code-mode-host") ||
-        relativePath.endsWith("/codex-code-mode-host.exe") ||
         relativePath.endsWith("/node") ||
         relativePath.endsWith("/node.exe")
     );
@@ -241,6 +238,7 @@ export default async function verifyElectronBundle(packContext) {
     if (!arch) throw new Error(`Unsupported packaged Claude architecture: ${packContext.arch}`);
     const target = packContext.electronPlatformName === "darwin" && arch === "universal"
         ? "universal-apple-darwin" : claudeHostTarget(packContext.electronPlatformName, arch);
+    await validateCodexRuntime(path.join(resourcesDir, "native-backend", "embedded", "codex-acp"), target);
     await validateClaudeRuntime(path.join(resourcesDir, "native-backend", "embedded", "claude-agent-acp"), target);
     await validatePiRuntime(path.join(resourcesDir, "native-backend", "embedded", "pi-acp"));
 }

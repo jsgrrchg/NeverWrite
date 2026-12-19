@@ -8,22 +8,16 @@ import { fileURLToPath } from "node:url";
 import {
     MAC_UNIVERSAL_COMPONENT_TARGETS,
     MAC_UNIVERSAL_TARGET,
-    createCodexRuntimeBundlePlan,
     envSuffixForTarget,
     executableNameForTarget,
     universalMacLipoVerifyArgs,
-    validateCodexRuntimeBundleArchitectures,
-    validateCodexRuntimeBundleInputs,
-    validateCodexRuntimeSourceAlignment,
 } from "./stage-electron-sidecar-helpers.mjs";
-import { resolveCodexV8CargoEnvironment } from "./codex-v8-artifacts.mjs";
 import { resolveClaudeRuntimeSource } from "./claude-runtime.mjs";
 import { resolvePiRuntimeSource } from "./pi-runtime.mjs";
 
 const appRoot = fileURLToPath(new URL("..", import.meta.url));
 const workspaceRoot = path.resolve(appRoot, "..", "..");
 const stagedDir = path.join(appRoot, "out", "native-backend");
-const binariesDir = path.join(stagedDir, "binaries");
 const embeddedDir = path.join(stagedDir, "embedded");
 const embeddedAssetsDir = path.join(appRoot, "embedded");
 const embeddedNodeCacheDir = path.join(appRoot, ".cache", "embedded-node");
@@ -86,17 +80,6 @@ async function pathExists(filePath) {
         return true;
     } catch {
         return false;
-    }
-}
-
-async function readExecutableHeader(filePath) {
-    const file = await fs.open(filePath, "r");
-    try {
-        const buffer = Buffer.alloc(64 * 1024);
-        const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
-        return buffer.subarray(0, bytesRead);
-    } finally {
-        await file.close();
     }
 }
 
@@ -457,28 +440,6 @@ async function buildNativeBackendForTarget(targetTriple) {
     );
 }
 
-async function buildCodexForTarget(targetTriple) {
-    const v8Environment = await resolveCodexV8CargoEnvironment({
-        targetTriple,
-    });
-    await run(
-        "cargo",
-        [
-            "build",
-            "--manifest-path",
-            path.join(workspaceRoot, "vendor", "codex-acp", "Cargo.toml"),
-            "--locked",
-            "--release",
-            "--target",
-            targetTriple,
-            "--bins",
-            "--quiet",
-        ],
-        workspaceRoot,
-        v8Environment,
-    );
-}
-
 async function resolveSingleTargetRuntimeBinary({
     targetTriple,
     baseEnvKey,
@@ -534,33 +495,6 @@ const nativeBackendName = executableNameForTarget(
 );
 const stagedPath = path.join(stagedDir, nativeBackendName);
 const isUniversalMac = isMacUniversalTarget(targetTriple);
-const codexRuntimePlan = createCodexRuntimeBundlePlan({
-    targetTriple,
-    workspaceRoot,
-    skipBuild: args.skipBuild,
-});
-validateCodexRuntimeSourceAlignment({
-    adapterManifest: await fs.readFile(
-        path.join(workspaceRoot, "vendor", "codex-acp", "Cargo.toml"),
-        "utf8",
-    ),
-    lockfile: await fs.readFile(
-        path.join(workspaceRoot, "vendor", "codex-acp", "Cargo.lock"),
-        "utf8",
-    ),
-    ptyManifest: await fs.readFile(
-        path.join(
-            workspaceRoot,
-            "vendor",
-            "codex-acp",
-            "vendor",
-            "codex-utils-pty",
-            "Cargo.toml",
-        ),
-        "utf8",
-    ),
-});
-
 let stagingNativeBackendPath;
 
 if (isUniversalMac) {
@@ -594,37 +528,7 @@ if (isUniversalMac) {
     );
 }
 
-// Both companion binaries come from one Cargo invocation for each target.
-for (const buildTarget of codexRuntimePlan.buildTargets) {
-    await buildCodexForTarget(buildTarget);
-}
-
-// Resolve and validate the complete pair before replacing the existing staging tree.
-await validateCodexRuntimeBundleInputs(codexRuntimePlan, pathExists);
-await validateCodexRuntimeBundleArchitectures(
-    codexRuntimePlan,
-    targetTriple,
-    readExecutableHeader,
-);
-if (isUniversalMac) {
-    for (const binary of codexRuntimePlan.binaries) {
-        if (binary.inputPaths.length === 1) {
-            await verifyUniversalBinary(
-                binary.inputPaths[0],
-                binary.description,
-            );
-        }
-    }
-}
-const stagingCodexRuntime = await Promise.all(
-    codexRuntimePlan.binaries.map(async (binary) => ({
-        ...binary,
-        inputPaths: await Promise.all(
-            binary.inputPaths.map(materializeStagingSource),
-        ),
-    })),
-);
-
+const codexSource = await prepareCodexRuntime(targetTriple);
 const nodeSource = await resolveEmbeddedNodeSource(targetTriple);
 const claudeEmbeddedSource = await resolveClaudeRuntimeSource(targetTriple, {
     configuredSource: process.env.NEVERWRITE_CLAUDE_EMBEDDED_DIR?.trim(),
@@ -644,33 +548,14 @@ if (Array.isArray(stagingNativeBackendPath)) {
 } else {
     await fs.copyFile(stagingNativeBackendPath, stagedPath);
 }
-await fs.mkdir(binariesDir, { recursive: true });
-for (const binary of stagingCodexRuntime) {
-    const outputPath = path.join(binariesDir, binary.outputName);
-    if (binary.inputPaths.length > 1) {
-        await lipoCreate(binary.inputPaths, outputPath);
-    } else {
-        await fs.copyFile(binary.inputPaths[0], outputPath);
-    }
-}
-if (isUniversalMac) {
-    await verifyUniversalBinary(stagedPath, "Native backend");
-    for (const binary of stagingCodexRuntime) {
-        await verifyUniversalBinary(
-            path.join(binariesDir, binary.outputName),
-            binary.description,
-        );
-    }
-}
+if (isUniversalMac) await verifyUniversalBinary(stagedPath, "Native backend");
 await fs.mkdir(embeddedDir, { recursive: true });
 if (nodeSource.kind === "universal-directory") {
     await stageUniversalEmbeddedNodeRuntime(nodeSource);
 } else {
     await stageEmbeddedNodeRuntime(nodeSource);
 }
-if (process.env.NEVERWRITE_CODEX_NPM) {
-    await fs.cp(await prepareCodexRuntime(targetTriple), path.join(embeddedDir, "codex-acp"), { recursive: true, dereference: true });
-}
+await fs.cp(codexSource, path.join(embeddedDir, "codex-acp"), { recursive: true, dereference: true });
 await fs.cp(claudeEmbeddedSource, path.join(embeddedDir, "claude-agent-acp"), {
     recursive: true,
     dereference: true,
@@ -681,10 +566,6 @@ await fs.cp(piEmbeddedSource, path.join(embeddedDir, "pi-acp"), {
 });
 
 await ensureExecutableIfNeeded(stagedPath);
-for (const binary of stagingCodexRuntime) {
-    await ensureExecutableIfNeeded(path.join(binariesDir, binary.outputName));
-}
-
 const stagedNodeBinary = path.join(
     embeddedDir,
     "node",

@@ -7,10 +7,12 @@ import {
     rpmArchForBuildTarget,
 } from "../../../scripts/electron-release-lib.mjs";
 
-const REQUIRED_CODEX_RUNTIME_PATHS = [
-    "/native-backend/binaries/codex-acp",
-    "/native-backend/binaries/codex-code-mode-host",
-];
+function codexPaths(architecture) {
+    const arm = architecture === "arm64" || architecture === "aarch64";
+    const root = "/native-backend/embedded/codex-acp/node_modules/@openai/codex-linux-";
+    const bin = root + (arm ? "arm64/vendor/aarch64" : "x64/vendor/x86_64") + "-unknown-linux-musl/bin/";
+    return [bin + "codex", bin + "codex-code-mode-host"];
+}
 
 function parseArgs(argv) {
     const args = {
@@ -95,8 +97,8 @@ function assertRpmSignature(rpmPath) {
     }
 }
 
-function assertRuntimeContents(files) {
-    for (const runtimePath of REQUIRED_CODEX_RUNTIME_PATHS) {
+function assertRuntimeContents(files, expectedArch) {
+    for (const runtimePath of codexPaths(expectedArch)) {
         if (!files.includes(runtimePath)) {
             throw new Error(
                 `RPM package is missing required Codex runtime binary: ${runtimePath}`,
@@ -120,7 +122,7 @@ function main() {
     }
     const info = runCommand("rpm", ["-qip", rpmPath]);
     const files = runCommand("rpm", ["-qlp", rpmPath]);
-    assertRuntimeContents(files);
+    assertRuntimeContents(files, expectedArch);
 
     const nameMatch = info.match(/^Name\s*:\s*(\S+)/m);
     if (!nameMatch || nameMatch[1] !== "neverwrite") {
