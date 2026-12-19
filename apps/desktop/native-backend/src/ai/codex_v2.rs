@@ -154,10 +154,10 @@ fn permission(request: wire::RequestPermissionRequest) -> AcpResult<RequestPermi
 }
 
 #[derive(Default)]
-struct Turns {
+pub(super) struct Turns {
     // v2 acknowledges insertion before the turn ends. Only idle ends a turn.
     pending: Mutex<HashMap<String, String>>,
-    replayed: Mutex<HashSet<String>>,
+    replaying: Option<String>,
 }
 
 impl Turns {
@@ -170,7 +170,7 @@ impl Turns {
         }
     }
 
-    async fn notify(
+    pub(super) async fn notify(
         &self,
         client: &NativeAcpClient,
         notification: wire::UpdateSessionNotification,
@@ -179,22 +179,50 @@ impl Turns {
         let id = notification.session_id.0.to_string();
         let update = &mut payload["update"];
         if update["sessionUpdate"] == "replay_complete" {
-            self.replayed.lock().unwrap().insert(id);
+            if self.replaying.as_deref() == Some(&id) {
+                client
+                    .suppress_replayed_session_events
+                    .store(false, Ordering::Relaxed);
+            }
             return Ok(());
         }
         if client
             .suppress_replayed_session_events
             .load(Ordering::Relaxed)
-            && !self.replayed.lock().unwrap().contains(&id)
         {
             return Ok(());
         }
         match update["sessionUpdate"].as_str() {
+            Some("subagent_update") => {
+                let parent = client.resolve_app_session_id(&id, None);
+                let background = update["state"]["background"].as_array().map(Vec::len);
+                client.child_update(&parent, decode(update.take())?, background);
+                return Ok(());
+            }
             Some("state_update") => {
-                if update["state"] == "idle" {
+                let parent =
+                    client.session_state.lock().ok().and_then(|state| {
+                        state.sessions.get(&id)?.session.parent_session_id.clone()
+                    });
+                if let Some(parent) = parent {
+                    let background = update["background"].as_array().map(Vec::len);
+                    client.child_update(
+                        &parent,
+                        decode(json!({"sessionId":id, "state":update}))?,
+                        background,
+                    );
+                } else if update["state"] == "idle" {
                     self.finish(client, &id);
                 }
                 return Ok(());
+            }
+            Some("notice") => {
+                let title = update["title"].as_str().unwrap_or("Codex");
+                let text = update["description"].as_str().map_or_else(
+                    || title.to_string(),
+                    |description| format!("{title}\n{description}"),
+                );
+                *update = json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}});
             }
             Some("config_option_update") => {
                 let options = config_options(update["configOptions"].take())?;
@@ -211,7 +239,6 @@ impl Turns {
                 | "user_message_chunk"
                 | "session_info_update"
                 | "usage_update"
-                | "subagent_update"
                 | "session_message"
                 | "session_message_chunk",
             ) => {}
@@ -245,7 +272,13 @@ pub(super) async fn run(
     active: Arc<Mutex<Option<String>>>,
     mut child: tokio::process::Child,
 ) -> AcpResult<()> {
-    let turns = Arc::new(Turns::default());
+    let turns = Arc::new(Turns {
+        replaying: match &mode {
+            AcpSessionStartMode::Load { session_id, .. } => Some(session_id.clone()),
+            _ => None,
+        },
+        ..Default::default()
+    });
     let builder =
         Client
             .v2()
@@ -382,9 +415,6 @@ pub(super) async fn run(
                 )
             }
         };
-        client
-            .suppress_replayed_session_events
-            .store(false, Ordering::Relaxed);
         let mut session = session_from_acp_response(
             CODEX_RUNTIME_ID,
             id.clone(),

@@ -14579,6 +14579,24 @@ const createChatStore: StateCreator<ChatStore> = (set, get) => {
                 return;
             }
 
+            if (targetSession.runtimeId === "codex-acp" && targetSession.parentSessionId) {
+                if (!targetSession.canCancelSubagent || isClosedSubagentSession(targetSession) ||
+                    (targetSession.subagentState !== "running" && targetSession.subagentState !== "requires_action")) {
+                    return;
+                }
+                // Cancellation is a notification. The child's next state update
+                // determines when the foreground work has actually stopped.
+                try {
+                    await aiCancelTurn(resolvedSessionId);
+                } catch (error) {
+                    get().applySessionError({
+                        session_id: resolvedSessionId,
+                        message: getAiErrorMessage(error, "Failed to stop the subagent."),
+                    });
+                }
+                return;
+            }
+
             const existingPendingStop =
                 _pendingStopBySessionId.get(resolvedSessionId);
             if (existingPendingStop) {

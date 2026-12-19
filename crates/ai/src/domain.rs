@@ -108,6 +108,8 @@ pub struct AiSession {
     pub subagent_state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent_stop_reason: Option<String>,
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub subagent_background_count: Option<usize>,
     #[serde(default, skip_deserializing)]
     pub can_cancel_subagent: bool,
     pub session_id: String,

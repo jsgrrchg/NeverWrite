@@ -1276,9 +1276,13 @@ export function AIChatSessionView({
                                         requires_action: "Waiting for your response",
                                         idle: "Idle",
                                     } as Record<string, string>)[session?.subagentState ?? ""] ?? "Status unavailable"}
+                                    {!isClosedSubagent && session?.subagentBackgroundCount
+                                        ? ` · ${session.subagentBackgroundCount} in background`
+                                        : ""}
                                     {parentTitle ? " · " + parentTitle : ""}
                                 </span>
-                                {session?.canCancelSubagent && !isClosedSubagent && session.runtimeState !== "persisted_only" && (
+                                {session?.canCancelSubagent && !isClosedSubagent && session.runtimeState === "live" &&
+                                    (session.subagentState === "running" || session.subagentState === "requires_action") && (
                                     <button type="button" className="rounded border px-3 py-1"
                                         onClick={() => void chatActions.stopStreaming(sessionId)}>
                                         Stop subagent

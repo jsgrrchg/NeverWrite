@@ -242,7 +242,7 @@ impl ToolDiffState {
         resolve_tool_path(display_path, self.session_cwd(session_id).as_deref())
     }
 
-    fn session_cwd(&self, session_id: &str) -> Option<PathBuf> {
+    pub fn session_cwd(&self, session_id: &str) -> Option<PathBuf> {
         self.session_cwds
             .lock()
             .ok()

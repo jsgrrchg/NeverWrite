@@ -9,6 +9,7 @@ const marker = "neverwrite_native_codex_test";
 const mock = await startResponsesMock({
     marker,
     expectImage: false,
+    allowContinuation: true,
     expectedToolOutput: (output) => output.includes(marker),
 });
 const root = await fs.mkdtemp(path.join(os.tmpdir(), "neverwrite-codex-v2-"));
@@ -54,33 +55,38 @@ wire_api = "responses"
         vaultPath,
     });
     assert.equal(session.model_id, "test-gpt-5.1-codex");
-    const cursor = client.eventCursor();
-    await client.invoke("ai_send_message", {
-        sessionId: session.session_id,
-        content: "Run code mode",
-        attachments: [],
-    });
-    const result = await client.waitEventAfter(
-        cursor,
-        (e) =>
-            e.eventName === "ai://session-error" ||
-            (e.eventName === "ai://message-completed" &&
-                e.payload.turn_complete),
-        "Codex idle",
-        20000,
-    );
-    assert.equal(
-        result.eventName,
-        "ai://message-completed",
-        JSON.stringify(result),
-    );
-    await client.waitEventAfter(
-        cursor,
-        (e) =>
-            e.eventName === "ai://message-delta" &&
-            e.payload.delta.includes(marker),
-        "Codex result",
-    );
+    async function runTurn(sessionId, content) {
+        const cursor = client.eventCursor();
+        await client.invoke("ai_send_message", {
+            sessionId,
+            content,
+            attachments: [],
+        });
+        const result = await client.waitEventAfter(
+            cursor,
+            (e) =>
+                e.eventName === "ai://session-error" ||
+                (e.eventName === "ai://message-completed" &&
+                    e.payload.session_id === sessionId &&
+                    e.payload.turn_complete),
+            "Codex idle",
+            20000,
+        );
+        assert.equal(
+            result.eventName,
+            "ai://message-completed",
+            JSON.stringify(result),
+        );
+        await client.waitEventAfter(
+            cursor,
+            (e) =>
+                e.eventName === "ai://message-delta" &&
+                e.payload.session_id === sessionId &&
+                e.payload.delta.includes(marker),
+            "Codex result",
+        );
+    }
+    await runTurn(session.session_id, "Run code mode");
     assert.equal(mock.requests.length, 2);
     const args = {
         input: {
@@ -93,15 +99,16 @@ wire_api = "responses"
     const fork = await client.invoke("ai_fork_runtime_session", args);
     assert.notEqual(fork.session_id, session.session_id);
     assert.equal(fork.model_id, session.model_id);
+    await runTurn(fork.session_id, "Continue the fork");
     await client.invoke("ai_delete_runtime_session", {
         sessionId: session.session_id,
     });
     const resumed = await client.invoke("ai_resume_runtime_session", args);
     assert.equal(resumed.session_id, session.session_id);
     assert.equal(resumed.model_id, session.model_id);
-    console.log(
-        "Codex native session completed a tool turn and returned to idle.",
-    );
+    await runTurn(resumed.session_id, "Continue the original");
+    assert.equal(mock.requests.length, 4);
+    console.log("Codex native session retained context after fork and resume.");
 } finally {
     client?.dispose();
     await mock.close();

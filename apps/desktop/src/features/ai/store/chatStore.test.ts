@@ -20420,6 +20420,25 @@ describe("chatStore", () => {
         });
     });
 
+    it("only cancels a running Codex child with permission and waits for its state update", async () => {
+        const child = {
+            ...createSessionWithTrackedFiles("session-child", []),
+            parentSessionId: "parent",
+            runtimeId: "codex-acp",
+            runtimeState: "live" as const,
+            status: "streaming" as const,
+            subagentState: "running",
+        };
+        useChatStore.setState({ sessionsById: { [child.sessionId]: child } });
+        invokeMock.mockClear();
+        await useChatStore.getState().stopStreaming(child.sessionId);
+        expect(invokeMock).not.toHaveBeenCalled();
+        useChatStore.getState().upsertSession({ ...child, canCancelSubagent: true });
+        await useChatStore.getState().stopStreaming(child.sessionId);
+        expect(invokeMock).toHaveBeenCalledWith("ai_cancel_turn", { sessionId: child.sessionId });
+        expect(useChatStore.getState().sessionsById[child.sessionId]?.status).toBe("streaming");
+    });
+
     it("persists background child tool activity even when the child is not open", async () => {
         const parent = {
             ...createSessionWithTrackedFiles("session-parent", []),

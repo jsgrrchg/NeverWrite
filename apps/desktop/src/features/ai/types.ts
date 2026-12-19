@@ -579,6 +579,7 @@ export interface AIChatSession {
     closedAt?: string | null;
     subagentState?: string | null;
     subagentStopReason?: string | null;
+    subagentBackgroundCount?: number;
     canCancelSubagent?: boolean;
     /**
      * For the "claude-code-terminal" pseudo-runtime: the terminal runtime this
@@ -661,6 +662,7 @@ export interface AIBackendSessionPayload {
     closed_at?: string | null;
     subagent_state?: string | null;
     subagent_stop_reason?: string | null;
+    subagent_background_count?: number;
     can_cancel_subagent?: boolean;
     title?: string | null;
     runtime_id: string;
