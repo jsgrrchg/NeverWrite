@@ -4614,11 +4614,32 @@ async fn send_acp_authenticate_request(
     Ok(())
 }
 
+// Keep persisted method names stable and accept custom adapters with the legacy IDs.
+fn codex_auth_id<'a>(method: &'a str, response: &InitializeResponse) -> &'a str {
+    let upstream = match method {
+        "chatgpt" => "chat-gpt",
+        "codex-api-key" | "openai-api-key" => "api-key",
+        _ => return method,
+    };
+    if acp_initialize_response_has_auth_method(response, upstream) {
+        upstream
+    } else {
+        method
+    }
+}
+
 async fn run_acp_auth_handshake(
     connection: &ConnectionTo<Agent>,
     spec: &AcpProcessSpec,
     initialize_response: &InitializeResponse,
 ) -> Result<(), agent_client_protocol::Error> {
+    if spec.runtime_id == CODEX_RUNTIME_ID {
+        if let Some(method @ ("openai-api-key" | "codex-api-key")) = spec.auth_method.as_deref() {
+            if codex_auth_id(method, initialize_response) == "api-key" {
+                return send_acp_authenticate_request(connection, "api-key", None).await;
+            }
+        }
+    }
     let Some(request) = validate_acp_auth_handshake_request(spec, initialize_response)
         .map_err(|message| agent_client_protocol::Error::internal_error().data(message))?
     else {
@@ -4692,6 +4713,22 @@ fn apply_acp_process_environment(command: &mut Command, spec: &AcpProcessSpec) {
     for (key, value) in &spec.env {
         command.env(key, value);
     }
+    if spec.runtime_id == CODEX_RUNTIME_ID {
+        match spec.auth_method.as_deref() {
+            Some("openai-api-key") => {
+                command.env_remove("CODEX_API_KEY");
+            }
+            Some("codex-api-key") => {
+                command.env_remove("OPENAI_API_KEY");
+            }
+            Some("chatgpt") => {
+                command
+                    .env_remove("CODEX_API_KEY")
+                    .env_remove("OPENAI_API_KEY");
+            }
+            _ => {}
+        }
+    }
     if !matches!(
         &spec.claude_provider_routing,
         ClaudeProviderProcessRouting::Inherit
@@ -4736,7 +4773,7 @@ async fn run_acp_auth_inner(
         .connect_with(transport, async move |connection: ConnectionTo<Agent>| {
             let auth_result = tokio::select! {
                 response = async {
-                    connection
+                    let initialized = connection
                         .send_request(
                             InitializeRequest::new(ProtocolVersion::LATEST)
                                 .client_capabilities(neverwrite_acp_client_capabilities(
@@ -4751,7 +4788,10 @@ async fn run_acp_auth_inner(
                         .await?;
                     match auth_command {
                         AcpAuthCommand::Authenticate(method_id) => {
-                            send_acp_authenticate_request(&connection, method_id, None).await?;
+                            let method = if spec.runtime_id == CODEX_RUNTIME_ID {
+                                codex_auth_id(&method_id, &initialized)
+                            } else { &method_id };
+                            send_acp_authenticate_request(&connection, method, None).await?;
                         }
                         AcpAuthCommand::Logout => {
                             connection
@@ -12661,6 +12701,22 @@ mod tests {
             child.session.runtime_session_id.as_deref(),
             Some(CHILD_RUNTIME_SESSION_ID)
         );
+    }
+
+    #[test]
+    fn codex_maps_saved_login_methods_only_when_advertised() {
+        let legacy = InitializeResponse::new(ProtocolVersion::LATEST);
+        assert_eq!(codex_auth_id("chatgpt", &legacy), "chatgpt");
+        let upstream = legacy.auth_methods(
+            serde_json::from_value(
+                json!([{"id":"chat-gpt","name":"ChatGPT"},{"id":"api-key","name":"Key"}]),
+            )
+            .unwrap(),
+        );
+        assert_eq!(codex_auth_id("chatgpt", &upstream), "chat-gpt");
+        for key in ["openai-api-key", "codex-api-key"] {
+            assert_eq!(codex_auth_id(key, &upstream), "api-key");
+        }
     }
 
     #[test]
