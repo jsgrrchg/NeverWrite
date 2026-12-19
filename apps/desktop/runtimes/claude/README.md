@@ -1,8 +1,8 @@
 # Claude runtime
 
 This private installation manifest pins the published Claude ACP adapter to
-`0.109.0`, using its official Claude Agent SDK dependency `0.3.328`. All eight
-SDK native packages are locked to `0.3.328` too. `baseline.json` records the
+`0.118.1`, using its official Claude Agent SDK dependency `0.3.347`. All eight
+SDK native packages are locked to `0.3.347` too. `baseline.json` records the
 complete production graph and published runtime hashes. There is no SDK
 override or local runtime patch; `patches.json` is empty.
 
@@ -36,7 +36,7 @@ https://github.com/agentclientprotocol/claude-agent-acp/pull/1006, so the runtim
 no longer carries a TaskList patch. The TaskList contracts remain as regression
 coverage for the published implementation.
 
-ACP `0.109.0` supplies Claude Code `2.1.328`. Its model catalog exposes Sonnet 5.5
+ACP `0.118.1` supplies Claude Code `2.1.347`. Its model catalog exposes Sonnet 5.5
 and Haiku 5.5 under the official `sonnet` and `haiku` aliases. NeverWrite's chat
 selector uses the model options returned by ACP; the native CLI resolves these
 aliases to `claude-sonnet-5-5` and `claude-haiku-5-5` on provider requests.
@@ -80,10 +80,10 @@ The `0.81.2` update keeps the same production dependency graph. Its published
 JavaScript changes the ACP agent, exit-plan handling, and native subagent
 runtime; the runtime baseline records those three new file hashes.
 
-The `0.109.0` baseline comes from published tag commit
-`9f1ca6eb9c65c2f5d1bbf48335af42947ddb74d6`. It includes ACP SDK `2.8.0`,
-Claude Agent SDK `0.3.328`, the resolved Anthropic SDK peer `1.7.0`, `diff`
-`9.0.0` and `zod` `4.6.7`. It records all 158 published JavaScript modules
+The `0.118.1` baseline comes from published tag commit
+`37be4f3713172c663ab048485f34e683e117bdc7`. It includes ACP SDK `2.15.0`,
+Claude Agent SDK `0.3.347`, the resolved Anthropic SDK peer `1.23.0`, `diff`
+`9.0.0` and `zod` `4.6.7`. It records all 178 published JavaScript modules
 and the complete locked production dependency graph. The security updates to
 `body-parser` `2.4.0` and `fast-uri` `3.1.9` remain locked with their integrity hashes.
 
@@ -329,6 +329,63 @@ succeeded against the new baseline; preparation/watcher/smoke-harness tests pass
 (9), published-runtime contracts passed (6), and the real adapter/native CLI
 mock-provider smoke passed Sonnet selection, Read and cancellation. Real-account
 login and final packaged-app/platform CI smokes were not run locally.
+
+The `0.109.0` → `0.118.1` update covers every stable release from `0.109.1` to
+`0.118.1` in the
+[upstream changelog](https://github.com/agentclientprotocol/claude-agent-acp/blob/v0.118.1/CHANGELOG.md)
+(the `preview` tags are not used). Changes that reach NeverWrite's ACP v1
+integration:
+
+- `0.109.1` shows readable titles for MCP tool calls and reports unusable Claude
+  subscriptions as unauthenticated. `0.111.0` starts a session without the MCP
+  servers that Claude Code refuses and writes error messages as plain text.
+- `0.113.0` serves `/plugin` and starts Remote Control with the session when
+  Claude Code asks for it.
+- `0.114.0` refuses to start a session when Claude Code skipped an invalid
+  settings file. `session/new` fails with an error that names the file and the
+  reason. It also respects remote managed settings for model, effort and
+  permission modes, and follows the permission mode Claude Code reports.
+- `0.115.1` hides the Claude Code commands that do nothing over ACP.
+- `0.117.0` asks the user about an action that Auto mode cannot check, honors
+  `ANTHROPIC_MODEL` from `settings.env`, and keeps command output that contains a
+  code fence inside its console block.
+- `0.117.1` refuses `/clear`, removes the plan approval's clear-context option,
+  and reports a 403 as a refused request instead of a sign-out. NeverWrite has no
+  code that depends on `/clear` or on that option.
+- `0.118.0` launches an npm-installed Claude Code from `claude.cmd` on Windows.
+- `0.118.1` leaves no orphaned Claude Code process when session requests overlap,
+  and sends a file's old text in the approval of a Write to clients without
+  `diffPatch`, such as NeverWrite. That text is normalized to LF. The backend
+  keeps the snapshot it already read from disk, so rejecting a change to a CRLF
+  file still restores its original line endings.
+
+`session/rewind`, `_session/read`, `_providers/models`, session cursors, the AIR
+session index and the ACP v2 changes are optional or capability gated, and are not
+enabled by the current client integration.
+
+ACP SDK moves from `2.8.0` to `2.15.0` and Claude Agent SDK and all eight native
+packages from `0.3.328` to `0.3.347`. Regenerating the isolated lockfile also moves
+the Anthropic SDK peer from `1.12.0` to `1.23.0`, `@modelcontextprotocol/sdk` to
+`1.32.3`, and nine other transitive dependencies within their declared ranges. No
+incompatible change was found for the existing ACP v1 integration, and no UI
+changes, SDK overrides or runtime patches are needed. This covers the update
+notices [#572](https://github.com/jsgrrchg/NeverWrite/issues/572) to
+[#576](https://github.com/jsgrrchg/NeverWrite/issues/576) and
+[#578](https://github.com/jsgrrchg/NeverWrite/issues/578) to
+[#584](https://github.com/jsgrrchg/NeverWrite/issues/584).
+
+Local validation of `0.118.1` on Linux x64 (Node `22.23.1`): preparation
+succeeded against the new baseline; preparation/watcher/smoke-harness tests passed
+(9), published-runtime contracts passed (6), and the real adapter/native CLI
+mock-provider smoke passed Sonnet selection, Read and cancellation. AI/settings
+tests passed (1,233), script tests passed (85), native-backend tests passed (372),
+and `npx tsc -b`, `cargo build -p neverwrite-native-backend --locked` and
+`npm run electron:ai-runtime:smoke` passed. A separate local probe ran the same
+Read, Write, Edit and Bash turn on `0.109.0` and `0.118.1`: the tool calls,
+permission requests and final files matched, except for the old text now sent in
+Write approvals. Another probe confirmed the `session/new` error for invalid
+settings files. Real-account login and final packaged-app/platform CI smokes were
+not run locally.
 
 The push-only authStatus, goal, AIR session-failure and JetBrains file-audit
 extensions remain outside the current client integration. NeverWrite's own
