@@ -125,6 +125,11 @@ const CODEX_ACP_SHUTDOWN_COMPLETE_EVENT_TYPE: &str = "shutdown_complete";
 
 fn neverwrite_acp_client_capabilities(runtime_id: &str) -> ClientCapabilities {
     let capabilities = ClientCapabilities::new().fs(FileSystemCapabilities::new());
+    let capabilities = if runtime_id == CODEX_RUNTIME_ID {
+        capabilities.subagents(agent_client_protocol::v1::schema::SubagentCapabilities::new())
+    } else {
+        capabilities
+    };
     // Keep Grok's advertised surface unchanged when moving to the shared actor.
     if runtime_id == GROK_RUNTIME_ID {
         return capabilities;
@@ -3125,6 +3130,7 @@ struct NativeAcpClient {
     user_input_waiters: Arc<Mutex<HashMap<String, ElicitationWaiter>>>,
     url_elicitation_waiters: Arc<Mutex<HashMap<String, UrlElicitationWaiter>>>,
     completed_url_elicitations: Arc<Mutex<VecDeque<String>>>,
+    directed_messages: Arc<Mutex<HashSet<(String, String)>>>,
     suppressed_status_tool_calls: Arc<Mutex<HashSet<String>>>,
     tool_diffs: ToolDiffState,
     agent_writes: AgentWriteTracker,
@@ -3325,6 +3331,19 @@ impl NativeAcpClient {
     ) -> Option<AiToolActivityActionPayload> {
         if !self.allows_proprietary_actions() {
             return None;
+        }
+        for content in &tool_call.content {
+            if let ToolCallContent::Session(reference) = content {
+                if let Some(id) = self.find_app_session_id(&reference.session_id.0) {
+                    if id != session_id {
+                        return Some(AiToolActivityActionPayload {
+                            kind: "open_session".into(),
+                            session_id: id,
+                            label: None,
+                        });
+                    }
+                }
+            }
         }
         let meta = tool_call.meta.as_ref()?;
         let event_type = meta_string(meta, CODEX_ACP_EVENT_TYPE_KEY)?;
@@ -3777,6 +3796,28 @@ impl NativeAcpClient {
         let title =
             meta_string(meta, CODEX_ACP_AGENT_NICKNAME_KEY).or_else(|| meta_string(meta, "title"));
 
+        self.register_child(
+            runtime_parent_session_id,
+            runtime_child_session_id,
+            title,
+            cwd,
+            model_id,
+            reasoning_effort,
+        )
+    }
+
+    fn register_child(
+        &self,
+        runtime_parent_session_id: String,
+        runtime_child_session_id: String,
+        title: Option<String>,
+        cwd: Option<PathBuf>,
+        model_id: Option<String>,
+        reasoning_effort: Option<String>,
+    ) -> Option<AiSession> {
+        if runtime_parent_session_id == runtime_child_session_id {
+            return None;
+        }
         let mut state = self.session_state.lock().ok()?;
         if let Some(existing) = state.sessions.values().find(|managed| {
             managed.session.session_id == runtime_child_session_id
@@ -3800,6 +3841,10 @@ impl NativeAcpClient {
         session.session_id = runtime_child_session_id.clone();
         session.parent_session_id = Some(parent.session.session_id.clone());
         session.runtime_session_id = Some(runtime_child_session_id.clone());
+        session.subagent_state = None;
+        session.subagent_stop_reason = None;
+        session.can_cancel_subagent = false;
+        session.closed_at = None;
         session.title = title;
         session.status = AiSessionStatus::Idle;
 
@@ -4270,6 +4315,138 @@ impl NativeAcpClient {
         Ok(())
     }
 
+    fn child_update(
+        &self,
+        parent: &str,
+        update: agent_client_protocol::v1::schema::SubagentUpdate,
+    ) {
+        use agent_client_protocol::v1::schema::StateUpdate;
+        let child = update.session_id.0.to_string();
+        let title = update.title.as_opt_ref().map(|t| t.cloned());
+        let cwd = update.cwd.as_opt_ref().flatten().cloned();
+        let Some(registered) = self.register_child(
+            parent.into(),
+            child.clone(),
+            title.clone().flatten(),
+            cwd.clone(),
+            None,
+            None,
+        ) else {
+            return;
+        };
+        if registered.parent_session_id.as_deref() != Some(parent) {
+            return;
+        }
+        let id = registered.session_id;
+        if let Some(cwd) = cwd {
+            self.tool_diffs.register_session_cwd(&id, cwd);
+        }
+        let state = update.state.as_opt_ref().flatten();
+        let snapshot = {
+            let Ok(mut inner) = self.session_state.lock() else {
+                return;
+            };
+            let Some(managed) = inner.sessions.get_mut(&id) else {
+                return;
+            };
+            let session = &mut managed.session;
+            if let Some(title) = title {
+                session.title = title;
+            }
+            if let Some(caps) = update.capabilities.as_opt_ref() {
+                session.can_cancel_subagent = caps.is_some_and(|caps| caps.cancel.is_some());
+            }
+            if let Some(state) = state {
+                session.subagent_state = Some(
+                    match state {
+                        StateUpdate::Running(_) => "running",
+                        StateUpdate::RequiresAction(_) => "requires_action",
+                        StateUpdate::Idle(idle) => {
+                            session.can_cancel_subagent = false;
+                            session.subagent_stop_reason = serde_json::to_value(idle)
+                                .ok()
+                                .and_then(|v| v["stopReason"].as_str().map(str::to_owned));
+                            "idle"
+                        }
+                        _ => "unknown",
+                    }
+                    .into(),
+                );
+            }
+            session.clone()
+        };
+        self.emit(AI_SESSION_UPDATED_EVENT, snapshot);
+        match state {
+            Some(StateUpdate::Running(_) | StateUpdate::RequiresAction(_)) => {
+                self.begin_session_turn(&id, None)
+            }
+            Some(StateUpdate::Idle(_)) => self.end_session_turn(&id, None),
+            _ => {}
+        }
+    }
+
+    fn directed_message(
+        &self,
+        session_id: &str,
+        message: agent_client_protocol::v1::schema::SessionMessage,
+    ) {
+        let Some(content) = message.content.as_opt_ref().flatten() else {
+            return;
+        };
+        let text = content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text(value) => Some(value.text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if text.is_empty() {
+            return;
+        }
+        let key = (session_id.to_owned(), message.message_id.0.to_string());
+        if !self
+            .directed_messages
+            .lock()
+            .is_ok_and(|mut seen| seen.insert(key))
+        {
+            return;
+        }
+        let sender = message.sender_session_id.as_opt_ref().flatten();
+        let recipient = message.recipient_session_id.as_opt_ref().flatten();
+        let outgoing = sender.is_some_and(|id| id.0.as_ref() == session_id);
+        let other = if outgoing { recipient } else { sender };
+        let peer = other
+            .and_then(|id| {
+                self.session_state
+                    .lock()
+                    .ok()?
+                    .sessions
+                    .get(id.0.as_ref())?
+                    .session
+                    .title
+                    .clone()
+            })
+            .unwrap_or_else(|| "agent".into());
+        let role = if outgoing {
+            MessageRole::Assistant
+        } else {
+            MessageRole::User
+        };
+        self.end_text_streams_before_activity(session_id);
+        let message_id = self.begin_text_message(session_id, role);
+        self.emit(
+            AI_MESSAGE_DELTA_EVENT,
+            AiMessageDeltaPayload {
+                session_id: session_id.into(),
+                message_id,
+                delta: format!("{} {peer}\n{text}", if outgoing { "→" } else { "←" }),
+                role: role.as_str().into(),
+            },
+        );
+        self.end_text_message(session_id, role, false);
+    }
+
     async fn session_notification(
         &self,
         args: SessionNotification,
@@ -4287,6 +4464,8 @@ impl NativeAcpClient {
             return Ok(());
         }
         match args.update {
+            SessionUpdate::SubagentUpdate(update) => self.child_update(&session_id, update),
+            SessionUpdate::SessionMessage(message) => self.directed_message(&session_id, message),
             SessionUpdate::UserMessageChunk(ContentChunk {
                 content: ContentBlock::Text(text),
                 ..
@@ -5011,6 +5190,7 @@ async fn run_acp_actor_inner(
         user_input_waiters: Arc::clone(&context.elicitations.user_input_waiters),
         url_elicitation_waiters: Arc::clone(&context.elicitations.url_elicitation_waiters),
         completed_url_elicitations: Arc::clone(&context.elicitations.completed_url_elicitations),
+        directed_messages: Default::default(),
         suppressed_status_tool_calls: Arc::new(Mutex::new(HashSet::new())),
         tool_diffs: context.shared.tool_diffs.clone(),
         agent_writes: context.shared.agent_writes.clone(),
@@ -5734,6 +5914,9 @@ fn session_from_acp_response(
         parent_session_id: None,
         runtime_session_id: None,
         closed_at: None,
+        subagent_state: None,
+        subagent_stop_reason: None,
+        can_cancel_subagent: false,
         title: None,
         runtime_id: runtime_id.to_string(),
         runtime_display_name: None,
@@ -7410,6 +7593,9 @@ fn new_session_with_id(runtime_id: &str, session_id: String) -> Result<AiSession
         parent_session_id: None,
         runtime_session_id: None,
         closed_at: None,
+        subagent_state: None,
+        subagent_stop_reason: None,
+        can_cancel_subagent: false,
         title: None,
         runtime_id: runtime_id.to_string(),
         runtime_display_name: None,
@@ -10831,6 +11017,7 @@ mod tests {
             user_input_waiters: Arc::new(Mutex::new(HashMap::new())),
             url_elicitation_waiters: Arc::new(Mutex::new(HashMap::new())),
             completed_url_elicitations: Arc::new(Mutex::new(VecDeque::new())),
+            directed_messages: Default::default(),
             suppressed_status_tool_calls: Arc::new(Mutex::new(HashSet::new())),
             tool_diffs: ToolDiffState::default(),
             agent_writes: AgentWriteTracker::default(),
@@ -12717,6 +12904,33 @@ mod tests {
         for key in ["openai-api-key", "codex-api-key"] {
             assert_eq!(codex_auth_id(key, &upstream), "api-key");
         }
+    }
+
+    #[test]
+    fn standard_child_can_be_reactivated_without_recreating_history() {
+        let (tx, rx) = mpsc::channel();
+        let state = Arc::new(Mutex::new(NativeAiInner::default()));
+        insert_test_managed_session(&state, CODEX_RUNTIME_ID, PARENT_RUNTIME_SESSION_ID);
+        let client = test_client_with_state(tx, Arc::clone(&state));
+        for activity in ["running", "idle", "running"] {
+            for update in [
+                json!({"sessionUpdate":"subagent_update","sessionId":"worker","title":"Tests","state":{"state":activity},"capabilities":{"cancel":{}}}),
+                json!({"sessionUpdate":"session_message","messageId":"1","senderSessionId":"worker","content":[{"type":"text","text":"ok"}]}),
+            ] {
+                let args = serde_json::from_value(
+                    json!({"sessionId":PARENT_RUNTIME_SESSION_ID,"update":update}),
+                )
+                .unwrap();
+                run_client_future(client.session_notification(args)).unwrap();
+            }
+            let snapshot = state.lock().unwrap();
+            assert_eq!(snapshot.sessions.len(), 2);
+            let child = &snapshot.sessions["worker"].session;
+            assert_eq!(child.subagent_state.as_deref(), Some(activity));
+            assert_eq!(child.can_cancel_subagent, activity == "running");
+            assert!(child.closed_at.is_none());
+        }
+        assert_eq!(rx.try_iter().filter(|e| matches!(e, RpcOutput::Event{event_name,..} if event_name==AI_MESSAGE_DELTA_EVENT)).count(),1);
     }
 
     #[test]

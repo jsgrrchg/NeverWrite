@@ -104,6 +104,12 @@ pub enum AcpContinuationStrategy {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AiSession {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_stop_reason: Option<String>,
+    #[serde(default, skip_deserializing)]
+    pub can_cancel_subagent: bool,
     pub session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
