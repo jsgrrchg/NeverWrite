@@ -1,3 +1,4 @@
+import { prepareCodexRuntime } from "./codex-runtime.mjs";
 import { spawn } from "node:child_process";
 import os from "node:os";
 import fs from "node:fs/promises";
@@ -666,6 +667,9 @@ if (nodeSource.kind === "universal-directory") {
     await stageUniversalEmbeddedNodeRuntime(nodeSource);
 } else {
     await stageEmbeddedNodeRuntime(nodeSource);
+}
+if (process.env.NEVERWRITE_CODEX_NPM) {
+    await fs.cp(await prepareCodexRuntime(targetTriple), path.join(embeddedDir, "codex-acp"), { recursive: true, dereference: true });
 }
 await fs.cp(claudeEmbeddedSource, path.join(embeddedDir, "claude-agent-acp"), {
     recursive: true,

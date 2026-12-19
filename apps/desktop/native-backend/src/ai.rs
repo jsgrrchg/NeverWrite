@@ -7701,6 +7701,15 @@ fn resolve_base_acp_command(runtime_id: &str, setup: &RuntimeSetupState) -> Reso
     }
 
     if runtime_id == CODEX_RUNTIME_ID {
+        if std::env::var_os("NEVERWRITE_CODEX_NPM").is_some() {
+            if let Some(target) = claude_dependency_target(std::env::consts::OS, std::env::consts::ARCH) {
+                let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../.cache/codex-runtime").join(target).join("dist/index.js");
+                if entry.is_file() {
+                    return codex_node_command(PathBuf::from("node"), entry, AiRuntimeBinarySource::Vendor);
+                }
+            }
+        }
         let vendor = codex_vendor_binary_path();
         if vendor.is_file() {
             return ResolvedAcpCommand {
@@ -7768,10 +7777,24 @@ fn resolve_base_acp_command(runtime_id: &str, setup: &RuntimeSetupState) -> Reso
     }
 }
 
+fn codex_node_command(node: PathBuf, entry: PathBuf, source: AiRuntimeBinarySource) -> ResolvedAcpCommand {
+    ResolvedAcpCommand {
+        display: Some(entry.display().to_string()),
+        program: Some(node),
+        args: vec![entry.display().to_string()],
+        source,
+    }
+}
+
 fn resolve_packaged_acp_command(runtime_id: &str) -> Option<ResolvedAcpCommand> {
     let resource_dir = acp_resource_dir()?;
     match runtime_id {
         CODEX_RUNTIME_ID => {
+            let entry = resource_dir.join("embedded/codex-acp/dist/index.js");
+            let node = resource_dir.join("embedded/node/bin").join(runtime_binary_name("node"));
+            if entry.is_file() && node.is_file() {
+                return Some(codex_node_command(node, entry, AiRuntimeBinarySource::Bundled));
+            }
             let binary = resource_dir
                 .join("binaries")
                 .join(runtime_binary_name("codex-acp"));

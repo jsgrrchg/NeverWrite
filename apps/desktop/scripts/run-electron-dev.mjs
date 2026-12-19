@@ -1,3 +1,4 @@
+import { prepareCodexRuntime } from "./codex-runtime.mjs";
 import { execFile, spawn } from "node:child_process";
 import http from "node:http";
 import path from "node:path";
@@ -110,6 +111,9 @@ process.on("unhandledRejection", (error) => {
 async function main() {
     await Promise.all([prepareClaudeRuntime(), preparePiRuntime()]);
 
+    if (process.env.NEVERWRITE_CODEX_NPM) {
+        await prepareCodexRuntime();
+    } else {
     const { stdout: rustcVersion } = await execFileAsync("rustc", ["-vV"], {
         cwd: workspaceRoot,
     });
@@ -129,6 +133,7 @@ async function main() {
         codexV8Environment,
     );
 
+    }
     await runOnce(
         "cargo",
         ["build", "-p", "neverwrite-native-backend"],
