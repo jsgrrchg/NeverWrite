@@ -13470,6 +13470,12 @@ const createChatStore: StateCreator<ChatStore> = (set, get) => {
                         "Failed to load the session.",
                     ),
                 });
+                if (
+                    get().sessionInventoryLoaded &&
+                    !get().sessionsById[sessionId]
+                ) {
+                    useChatTabsStore.getState().removeTabsForSession(sessionId);
+                }
             }
         },
 

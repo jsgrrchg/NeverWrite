@@ -306,6 +306,95 @@ describe("App web clipper routing", () => {
         expect(useChatTabsStore.getState().isReady).toBe(true);
     });
 
+    it("drops stale pending tabs and degrades an unresumable persisted conversation to a fresh chat on startup", async () => {
+        localStorage.setItem(
+            getChatTabsStorageKey("/vaults/a"),
+            JSON.stringify({
+                version: 2,
+                tabs: [
+                    {
+                        id: "stale-pending",
+                        sessionId: "pending:3ca63a9d-bd1a-4d18-aa31-2cd79eb62336",
+                        runtimeId: "codex-acp",
+                    },
+                ],
+                view: {
+                    mode: "conversation",
+                    sessionId: "ses_eb257f0abffenQ1j4IpH6SHc6y",
+                },
+                activeTabId: "stale-pending",
+            }),
+        );
+
+        const newSession = vi.fn(async () => "fresh-session-1");
+        useChatStore.setState({
+            initialize: vi.fn(async () => {
+                useChatStore.setState({
+                    runtimes: [
+                        {
+                            runtime: {
+                                id: "opencode-acp",
+                                name: "OpenCode ACP",
+                                capabilities: ["create_session"],
+                            },
+                            models: [{ id: "model-1", name: "Model 1" }],
+                            modes: [
+                                {
+                                    id: "default",
+                                    name: "Default",
+                                    disabled: false,
+                                },
+                            ],
+                            configOptions: [],
+                        },
+                    ] as never,
+                    setupStatusByRuntimeId: {
+                        "opencode-acp": {
+                            runtimeId: "opencode-acp",
+                            authReady: true,
+                            onboardingRequired: false,
+                            authMethods: [],
+                            statusMessage: null,
+                            cliInstalled: true,
+                            cliPath: "/usr/local/bin/opencode",
+                        },
+                    } as never,
+                });
+                return { sessionInventoryLoaded: true };
+            }),
+            sessionsById: {},
+            activeSessionId: null,
+            reconcileRestoredWorkspaceTabs: vi.fn(async () => {}),
+            getDefaultNewChatRuntimeId: vi.fn(() => "opencode-acp"),
+            newSession,
+        });
+        useChatTabsStore.setState({
+            restoreWorkspace: vi.fn(() => {
+                useChatTabsStore.setState({
+                    tabs: [],
+                    activeTabId: null,
+                    view: { mode: "empty" },
+                });
+            }),
+            hydrateForVault: vi.fn(),
+            isReady: false,
+            tabs: [],
+            activeTabId: null,
+            view: { mode: "empty" },
+        });
+
+        renderComponent(<App />);
+        await waitFor(() => {
+            expect(newSession).toHaveBeenCalledWith(
+                "opencode-acp",
+                expect.stringMatching(/^pending:/),
+            );
+        });
+        expect(useChatTabsStore.getState().view.mode).toBe("conversation");
+        expect(useChatTabsStore.getState().tabs).toHaveLength(1);
+        expect(useChatTabsStore.getState().tabs[0]?.id).not.toBe("stale-pending");
+    });
+
     it("registers and unregisters the current main window route", async () => {
         const view = renderComponent(<App />);
         await flushPromises();

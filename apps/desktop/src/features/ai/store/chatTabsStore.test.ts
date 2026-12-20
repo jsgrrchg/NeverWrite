@@ -197,4 +197,97 @@ describe("chatTabsStore", () => {
         ]);
         expect(useChatTabsStore.getState().activeTabId).toBe("tab-a");
     });
+
+    it("drops stale pending tabs on read, persistence, and workspace restoration", async () => {
+        localStorage.setItem(
+            "neverwrite.chat.tabs:/vaults/work",
+            JSON.stringify({
+                version: 2,
+                tabs: [
+                    {
+                        id: "pending-tab",
+                        sessionId: "pending:3ca63a9d-bd1a-4d18-aa31-2cd79eb62336",
+                        runtimeId: "codex-acp",
+                    },
+                    {
+                        id: "durable-tab",
+                        sessionId: "session-a",
+                        historySessionId: "history-a",
+                        runtimeId: "opencode-acp",
+                    },
+                ],
+                view: {
+                    mode: "conversation",
+                    sessionId: "pending:3ca63a9d-bd1a-4d18-aa31-2cd79eb62336",
+                },
+                activeTabId: "pending-tab",
+            }),
+        );
+
+        const parsed = readPersistedChatWorkspace("/vaults/work");
+        expect(parsed?.tabs).toEqual([
+            expect.objectContaining({
+                id: "durable-tab",
+                sessionId: "session-a",
+            }),
+        ]);
+        expect(parsed?.view).toEqual({ mode: "empty" });
+        expect(parsed?.activeTabId).toBe("durable-tab");
+
+        useChatTabsStore.getState().restoreWorkspace(
+            {
+                version: 2,
+                tabs: [
+                    {
+                        id: "pending-tab",
+                        sessionId: "pending:orphan",
+                        runtimeId: "codex-acp",
+                    },
+                ],
+                view: {
+                    mode: "conversation",
+                    sessionId: "ses_unresumable",
+                },
+                activeTabId: "pending-tab",
+            },
+            [],
+            null,
+        );
+
+        expect(useChatTabsStore.getState().tabs).toEqual([]);
+        expect(useChatTabsStore.getState().activeTabId).toBeNull();
+        expect(useChatTabsStore.getState().view).toEqual({ mode: "empty" });
+
+        markChatTabsReady();
+        useChatTabsStore.getState().openSessionTab("pending:transient", {
+            runtimeId: "opencode-acp",
+        });
+        await new Promise((resolve) => setTimeout(resolve, 550));
+        const persisted = readPersistedChatWorkspace("/vaults/work");
+        expect(persisted?.tabs).toEqual([]);
+    });
+
+    it("clears an unresumable persisted conversation view when it is absent from valid sessions", () => {
+        useChatTabsStore.getState().restoreWorkspace(
+            {
+                version: 2,
+                tabs: [],
+                view: {
+                    mode: "conversation",
+                    sessionId: "ses_eb257f0abffenQ1j4IpH6SHc6y",
+                },
+                activeTabId: null,
+            },
+            [
+                {
+                    sessionId: "session-other",
+                    historySessionId: "history-other",
+                    runtimeId: "opencode-acp",
+                },
+            ],
+            null,
+        );
+
+        expect(useChatTabsStore.getState().view).toEqual({ mode: "empty" });
+    });
 });

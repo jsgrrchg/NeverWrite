@@ -114,6 +114,7 @@ import {
     resetChatTabsStore,
     useChatTabsStore,
 } from "./features/ai/store/chatTabsStore";
+import { createNewChatInWorkspace } from "./features/ai/chatPaneMovement";
 import { resetChatStore, useChatStore } from "./features/ai/store/chatStore";
 import { useTerminalRuntimeStore } from "./features/terminal/terminalRuntimeStore";
 import { shouldAllowNativeContextMenu } from "./features/spellcheck/contextMenu";
@@ -1618,6 +1619,8 @@ export default function App() {
                     return;
                 }
                 const chatState = useChatStore.getState();
+                const hadSavedConversation =
+                    workspace?.view?.mode === "conversation";
                 restoreChatWorkspace(workspace, Object.values(chatState.sessionsById), null);
                 restoredWorkspace = true;
                 const restored = useChatTabsStore.getState();
@@ -1625,6 +1628,19 @@ export default function App() {
                     restored.tabs.map(tab => ({ id: tab.id, sessionId: tab.sessionId, historySessionId: tab.historySessionId ?? tab.conversationId ?? null, runtimeId: tab.runtimeId ?? null })),
                     null,
                 );
+                if (
+                    !cancelled &&
+                    hadSavedConversation &&
+                    useChatTabsStore.getState().view.mode === "empty" &&
+                    useChatStore.getState().getDefaultNewChatRuntimeId?.()
+                ) {
+                    const wasChatPaneVisible =
+                        useLayoutStore.getState().chatPaneVisible;
+                    await createNewChatInWorkspace();
+                    if (!wasChatPaneVisible) {
+                        useLayoutStore.getState().setChatPaneVisible(false);
+                    }
+                }
             } catch (error) {
                 if (!restoredWorkspace) {
                     hydrateChatWorkspace(workspace);
