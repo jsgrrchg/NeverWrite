@@ -13,6 +13,7 @@ on:
             - apps/desktop/src-electron/**
             - apps/desktop/native-backend/**
             - apps/desktop/runtimes/claude/**
+            - apps/desktop/runtimes/codex/**
             - rust-toolchain.toml
             - .github/workflows/electron-package-smoke.yml
             - .github/workflows/release-desktop.yml

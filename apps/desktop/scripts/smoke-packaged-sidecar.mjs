@@ -5,8 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { removeSmokeTempDirectory } from "./packaged-sidecar-isolation.mjs";
 import { smokeClaudeRuntime } from "./smoke-claude-runtime.mjs";
-
 
 const appRoot = fileURLToPath(new URL("..", import.meta.url));
 const executableName =
@@ -548,7 +548,7 @@ export async function runCodeModeTurn({
         mock = await startResponsesMock({ marker, expectedToolOutput, allowContinuation: Boolean(afterTurn) });
         await fs.writeFile(
             path.join(codexHome, "config.toml"),
-            `model = "test-gpt-5.1-codex"\nmodel_provider = "neverwrite-packaging-smoke"\nsuppress_unstable_features_warning = true\n\n[features.code_mode]\nenabled = true\n\n[features.code_mode_host]\nenabled = true\ndisable_in_process_fallback = true\n\n[model_providers.neverwrite-packaging-smoke]\nname = "NeverWrite packaging smoke"\nbase_url = "${mock.baseUrl}"\nenv_key = "NEVERWRITE_PACKAGING_SMOKE_API_KEY"\nwire_api = "responses"\n`,
+            `model = "test-gpt-5.1-codex"\nmodel_provider = "neverwrite-packaging-smoke"\nsuppress_unstable_features_warning = true\n\n[features]\nplugins = false\n\n[features.code_mode]\nenabled = true\n\n[features.code_mode_host]\nenabled = true\ndisable_in_process_fallback = true\n\n[model_providers.neverwrite-packaging-smoke]\nname = "NeverWrite packaging smoke"\nbase_url = "${mock.baseUrl}"\nenv_key = "NEVERWRITE_PACKAGING_SMOKE_API_KEY"\nwire_api = "responses"\n`,
         );
         client = new AcpClient(acpPath, {
             ...process.env,
@@ -630,10 +630,8 @@ export async function runCodeModeTurn({
     } finally {
         await client?.close();
         await mock?.close();
-        await Promise.all([
-            fs.rm(codexHome, { recursive: true, force: true }),
-            fs.rm(workspace, { recursive: true, force: true }),
-        ]);
+        // Codex helpers can outlive the adapter and keep writing for a moment.
+        await Promise.all([codexHome, workspace].map((directory) => removeSmokeTempDirectory(directory)));
     }
 }
 
