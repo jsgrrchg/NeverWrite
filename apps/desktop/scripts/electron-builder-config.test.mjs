@@ -20,6 +20,29 @@ test("electron-builder config matches the installed schema", async () => {
     await assert.doesNotReject(() => validateConfiguration(config));
 });
 
+test("macOS packaging loads the universal builder and round-trips Info.plist", async (t) => {
+    const fromBuilder = createRequire(require.resolve("app-builder-lib"));
+    // Some releases of @electron/universal expect a default export that plist 5 lacks.
+    const { makeUniversalApp } = fromBuilder("@electron/universal");
+    assert.equal(typeof makeUniversalApp, "function");
+
+    const { savePlistFile, parsePlistFile } = require(
+        "app-builder-lib/out/util/plist",
+    );
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "neverwrite-plist-"));
+    t.after(() => fs.rm(dir, { recursive: true, force: true }));
+    const file = path.join(dir, "Info.plist");
+    const info = {
+        CFBundleName: "Notes & files",
+        ElectronAsarIntegrity: {
+            "Resources/app.asar": { algorithm: "SHA256", hash: "abc" },
+        },
+        NSHighResolutionCapable: true,
+    };
+    await savePlistFile(file, info);
+    assert.deepEqual(await parsePlistFile(file), info);
+});
+
 test("macOS universal x64ArchFiles covers packaged native binaries", () => {
     const pattern = config.mac.x64ArchFiles;
 
