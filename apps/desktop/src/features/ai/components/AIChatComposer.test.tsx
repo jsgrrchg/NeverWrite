@@ -46,6 +46,7 @@ function renderComposer({
     status = "idle" as const,
     runtimeId,
     disabled = false,
+    canStopWhileDisabled = false,
     placeholderText,
     composerFontFamily = "system",
     availableCommands = [],
@@ -67,6 +68,7 @@ function renderComposer({
     status?: "idle" | "streaming";
     runtimeId?: string;
     disabled?: boolean;
+    canStopWhileDisabled?: boolean;
     placeholderText?: string;
     composerFontFamily?: EditorFontFamily;
     availableCommands?: AIAvailableCommand[];
@@ -104,6 +106,7 @@ function renderComposer({
             runtimeName="Assistant"
             runtimeId={runtimeId}
             disabled={disabled}
+            canStopWhileDisabled={canStopWhileDisabled}
             placeholderText={placeholderText}
             composerFontFamily={composerFontFamily}
             availableCommands={availableCommands}
@@ -457,6 +460,31 @@ describe("AIChatComposer mention picker", () => {
         });
 
         expect(screen.getByText("Loading agent")).toBeInTheDocument();
+    });
+
+    it("allows stopping a read-only child without accepting input or attachments", () => {
+        const { composer, onChange, onSubmit, onStop } = renderComposer({
+            disabled: true,
+            canStopWhileDisabled: true,
+            placeholderText: "Read only",
+            onSubmit: vi.fn(),
+            onStop: vi.fn(),
+        });
+        expect(composer).toHaveAttribute("contenteditable", "false");
+        expect(composer).toHaveAttribute("aria-readonly", "true");
+        expect(screen.getByText("Read only")).toBeVisible();
+        fireEvent.keyDown(composer, { key: "Enter" });
+        window.dispatchEvent(new CustomEvent(FILE_TREE_NOTE_DRAG_EVENT, {
+            detail: {
+                phase: "attach",
+                targetSessionId: "session-1",
+                notes: [{ id: "alpha.md", title: "Alpha", path: "/alpha.md" }],
+            },
+        }));
+        fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+        expect(onStop).toHaveBeenCalledOnce();
+        expect(onSubmit).not.toHaveBeenCalled();
+        expect(onChange).not.toHaveBeenCalled();
     });
 
     it("ignores targeted file-tree attaches for other chat sessions", async () => {

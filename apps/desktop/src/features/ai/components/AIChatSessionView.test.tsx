@@ -60,6 +60,8 @@ vi.mock("./AIChatMessageList", () => ({
 vi.mock("./AIChatComposer", () => ({
     AIChatComposer: ({
         disabled,
+        parts,
+        canStopWhileDisabled,
         expanded,
         contextBar,
         footer,
@@ -69,6 +71,8 @@ vi.mock("./AIChatComposer", () => ({
         placeholderText,
     }: {
         disabled?: boolean;
+        parts: unknown[];
+        canStopWhileDisabled?: boolean;
         expanded?: boolean;
         contextBar?: ReactNode;
         footer?: ReactNode;
@@ -83,6 +87,8 @@ vi.mock("./AIChatComposer", () => ({
                 type="button"
                 data-testid="chat-composer"
                 data-disabled={String(Boolean(disabled))}
+                data-parts={parts.length}
+                data-can-stop={String(canStopWhileDisabled)}
                 data-expanded={String(Boolean(expanded))}
                 onClick={onToggleExpanded}
             >
@@ -228,15 +234,25 @@ describe("AIChatSessionView", () => {
         useChatStore.setState({
             sessionsById: { parent, worker: child },
             sessionOrder: ["parent", "worker"],
+            composerPartsBySessionId: { worker: [{ id: "draft", type: "text", text: "Old draft" }] },
         });
         renderComponent(<AIChatSessionView sessionId="worker" focused />);
-        expect(screen.queryByTestId("chat-composer")).toBeNull();
-        expect(screen.getByRole("button", { name: "Stop subagent" })).toBeEnabled();
+        const composer = screen.getByTestId("chat-composer");
+        expect(composer).toHaveTextContent("Read only");
+        expect(composer).toHaveAttribute("data-disabled", "true");
+        expect(composer).toHaveAttribute("data-parts", "0");
+        expect(composer).toHaveAttribute("data-can-stop", "true");
+        expect(screen.getByTestId("chat-agent-controls")).toBeInTheDocument();
+        act(() => useChatStore.setState({
+            sessionsById: { parent, worker: { ...child, canCancelSubagent: false } },
+        }));
+        expect(composer).toHaveAttribute("data-can-stop", "false");
         act(() => useChatStore.setState({
             sessionsById: { parent, worker: { ...child, subagentState: "idle", subagentBackgroundCount: 1 } },
         }));
-        expect(screen.queryByRole("button", { name: "Stop subagent" })).toBeNull();
-        expect(screen.getByText("Idle · 1 in background")).toBeInTheDocument();
+        expect(composer).toHaveAttribute("data-can-stop", "false");
+        expect(composer).toHaveTextContent("Read only");
+        expect(screen.queryByText(/Idle ·/)).toBeNull();
         fireEvent.click(screen.getByRole("button", { name: "Open parent chat Parent task" }));
         expect(useChatTabsStore.getState().view).toMatchObject({ mode: "conversation", sessionId: parent.sessionId });
     });
