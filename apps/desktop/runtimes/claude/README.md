@@ -1,8 +1,8 @@
 # Claude runtime
 
 This private installation manifest pins the published Claude ACP adapter to
-`0.119.0`, using its official Claude Agent SDK dependency `0.3.353`. All eight
-SDK native packages are locked to `0.3.353` too. `baseline.json` records the
+`0.119.2`, using its official Claude Agent SDK dependency `0.3.355`. All eight
+SDK native packages are locked to `0.3.355` too. `baseline.json` records the
 complete production graph and published runtime hashes. There is no SDK
 override or local runtime patch; `patches.json` is empty.
 
@@ -36,10 +36,11 @@ https://github.com/agentclientprotocol/claude-agent-acp/pull/1006, so the runtim
 no longer carries a TaskList patch. The TaskList contracts remain as regression
 coverage for the published implementation.
 
-ACP `0.119.0` supplies Claude Code `2.1.353`. Its model catalog exposes Sonnet 5.5
-and Haiku 5.5 under the official `sonnet` and `haiku` aliases. NeverWrite's chat
-selector uses the model options returned by ACP; the native CLI resolves these
-aliases to `claude-sonnet-5-5` and `claude-haiku-5-5` on provider requests.
+ACP `0.119.2` supplies Claude Code `2.1.355`. Its model catalog exposes Opus 5.6,
+Sonnet 5.6 and Haiku 5.5 under the official `opus`, `sonnet` and `haiku` aliases.
+NeverWrite's chat selector uses the model options returned by ACP; the native CLI
+resolves these aliases to `claude-opus-5-6`, `claude-sonnet-5-6` and
+`claude-haiku-5-5` on provider requests.
 The checked-in smoke verifies Sonnet's concrete request ID on the initial turn,
 tool followup and cancellation. A separate local mock probe verified the Haiku
 catalog option, provider request ID, Read tool followup and cancellation.
@@ -80,9 +81,9 @@ The `0.81.2` update keeps the same production dependency graph. Its published
 JavaScript changes the ACP agent, exit-plan handling, and native subagent
 runtime; the runtime baseline records those three new file hashes.
 
-The `0.119.0` baseline comes from published tag commit
-`53364f570a4905c79a848e12412c83263fb5b307`. It includes ACP SDK `2.15.0`,
-Claude Agent SDK `0.3.353`, the resolved Anthropic SDK peer `1.24.0`, `diff`
+The `0.119.2` baseline comes from published tag commit
+`d3294c4ab1f44374d95a769142dd6f1eea9cfa53`. It includes ACP SDK `2.15.0`,
+Claude Agent SDK `0.3.355`, the resolved Anthropic SDK peer `1.25.0`, `diff`
 `9.0.0` and `zod` `4.6.7`. It records all 180 published JavaScript modules
 and the complete locked production dependency graph. The security updates to
 `body-parser` `2.4.0` and `fast-uri` `3.1.9` remain locked with their integrity hashes.
@@ -414,6 +415,51 @@ tests (372) passed, as did the mock-provider smoke, `npx tsc -b`, the native bac
 build and `npm run electron:ai-runtime:smoke`. A local probe of both published stream
 mappers confirmed the thinking and narration changes above. Real-account login and
 final packaged-app/platform CI smokes were not run locally.
+
+The `0.119.0` → `0.119.2` update covers two stable releases
+([upstream changelog](https://github.com/agentclientprotocol/claude-agent-acp/blob/v0.119.2/CHANGELOG.md)).
+
+`0.119.1`:
+
+- Claude Agent SDK `0.3.355` makes `claude-opus-5-6` and `claude-sonnet-5-6`
+  available. The `opus` and `sonnet` aliases now resolve to them, so a chat that
+  selects an alias changes model without any user action.
+- The default row of the model selector names the model's version in its description
+  (`Opus 5.6`).
+- Session IDs that traverse paths or name `Object.prototype` are rejected or
+  isolated. The `session/resume` serialization fix is for ACP v2, which NeverWrite
+  does not use.
+
+`0.119.2`:
+
+- Thinking streams live again. The adapter holds a thinking block only while it can
+  still be narration (250 ms) and then streams the rest. Narration is still sent as
+  `agent_message_chunk`. Narration that arrives more slowly than that appears first
+  as thinking and then again in the reply.
+- A reply that Claude Code rewrites after streaming it, for example with a
+  `MessageDisplay` hook, is sent once. The chat keeps the streamed text.
+- The internal line that lists the tools a subagent used no longer appears above its
+  report.
+- The model and context-usage fixes for loaded or resumed sessions, the rewind fix
+  and the model passed in the session options do not reach NeverWrite, which uses
+  none of them for Claude. The background-command output needs the `terminal_output`
+  capability and the background-launch fix needs native subagent sessions;
+  NeverWrite advertises neither.
+
+ACP SDK stays at `2.15.0`. Claude Agent SDK and all eight native packages move from
+`0.3.353` to `0.3.355`. Regenerating the lockfile also moves the Anthropic SDK peer
+to `1.25.0` and `hono` to `4.13.28`. No app code changes, SDK overrides or
+runtime patches are needed. This covers the update notice
+[#593](https://github.com/jsgrrchg/NeverWrite/issues/593).
+
+Local validation of `0.119.2` on Linux x64 (Node `22.23.1`): preparation succeeded
+against the new baseline; preparation/watcher/smoke-harness tests (9),
+published-runtime contracts (6) and `npm run electron:ai-runtime:smoke` passed.
+`npm run claude:smoke` fails: it still requires `sonnet` to be Sonnet 5.5
+(`claude-sonnet-5-5`), and the published CLI now resolves it to Sonnet 5.6. Temporary
+copies of that smoke which expect `claude-sonnet-5-6`, `claude-opus-5-6` and
+`claude-haiku-5-5` passed selection, provider model ID, Read and cancellation.
+Real-account login and packaged-app/platform CI smokes were not run locally.
 
 The push-only authStatus, goal, AIR session-failure and JetBrains file-audit
 extensions remain outside the current client integration. NeverWrite's own

@@ -144,11 +144,11 @@ upstream license is retained at
 
 | Package                                 | Version | License / Terms                 |
 | --------------------------------------- | ------- | ------------------------------- |
-| @agentclientprotocol/claude-agent-acp   | 0.119.0 | Apache-2.0                      |
+| @agentclientprotocol/claude-agent-acp   | 0.119.2 | Apache-2.0                      |
 | @agentclientprotocol/sdk                | 2.15.0  | Apache-2.0                      |
-| @anthropic-ai/claude-agent-sdk          | 0.3.353 | Anthropic SDK terms in LICENSE.md |
-| @anthropic-ai/claude-agent-sdk-*        | 0.3.353 | Anthropic SDK terms in LICENSE.md |
-| @anthropic-ai/sdk                       | 1.24.0  | MIT                             |
+| @anthropic-ai/claude-agent-sdk          | 0.3.355 | Anthropic SDK terms in LICENSE.md |
+| @anthropic-ai/claude-agent-sdk-*        | 0.3.355 | Anthropic SDK terms in LICENSE.md |
+| @anthropic-ai/sdk                       | 1.25.0  | MIT                             |
 | @modelcontextprotocol/sdk               | 1.32.3  | MIT                             |
 | zod                                     | 4.6.7   | MIT                             |
 
@@ -302,7 +302,7 @@ The bundled dictionary metadata lives in
 | -------------------------------- | ----------- | --------------------------------------- |
 | @agentclientprotocol/codex-acp 2.16.1                 | Apache-2.0  | github.com/agentclientprotocol/codex-acp     |
 | @openai/codex 0.178.0 | Apache-2.0 | github.com/openai/codex                 |
-| @agentclientprotocol/claude-agent-acp 0.119.0 | Apache-2.0 | github.com/agentclientprotocol/claude-agent-acp |
+| @agentclientprotocol/claude-agent-acp 0.119.2 | Apache-2.0 | github.com/agentclientprotocol/claude-agent-acp |
 | @anthropic-ai/claude-agent-sdk   | Anthropic SDK terms | Anthropic                       |
 | @agentclientprotocol/sdk         | Apache-2.0  | Agent Client Protocol                   |
 | pi-acp 0.0.33                    | MIT         | github.com/svkozak/pi-acp               |
