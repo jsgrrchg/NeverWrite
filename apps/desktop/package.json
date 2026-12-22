@@ -75,7 +75,7 @@
         "electron-updater": "^6.8.9",
         "katex": "^0.18.2",
         "mermaid": "^11.16.1",
-        "papaparse": "^5.5.3",
+        "papaparse": "^5.7.1",
         "pdfjs-dist": "^6.2.108",
         "react": "19.2.5",
         "react-datasheet-grid": "^4.11.6",
