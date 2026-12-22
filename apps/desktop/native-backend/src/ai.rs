@@ -1,5 +1,6 @@
 mod codex_prompts;
 mod codex_v2;
+mod turns;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -155,6 +156,9 @@ const AUTH_TERMINAL_DEFAULT_ROWS: u16 = 28;
 const AUTH_TERMINAL_MONITOR_INTERVAL: Duration = Duration::from_millis(120);
 const AUTH_TERMINAL_OUTPUT_CHUNK_SIZE: usize = 4096;
 const ACP_SESSION_START_TIMEOUT: Duration = Duration::from_secs(15);
+const DISCARDED_START_MESSAGE: &str = "The chat was closed before its AI runtime was ready.";
+/// The app terminates the backend 1.5 seconds after asking it to close.
+const DISCARDED_START_TIMEOUT: Duration = Duration::from_secs(1);
 const ACP_STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const ACP_RUNTIME_CONFIGURATION_ERROR_MARKER: &[u8] = b"error loading config:";
 const ACP_RUNTIME_CONFIGURATION_INVALID_DIAGNOSTIC: &str =
@@ -570,6 +574,7 @@ impl RuntimeSecretStore for InMemoryRuntimeSecretStore {
 struct RuntimeSetupStore {
     path: PathBuf,
     secrets: Arc<dyn RuntimeSecretStore>,
+    updating: Arc<Mutex<()>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -584,7 +589,19 @@ impl RuntimeSetupStore {
     }
 
     fn with_secret_store(path: PathBuf, secrets: Arc<dyn RuntimeSecretStore>) -> Self {
-        Self { path, secrets }
+        Self {
+            path,
+            secrets,
+            updating: Arc::default(),
+        }
+    }
+
+    /// Held from reading the setup to storing it. Requests that change it can
+    /// overlap, and the last one must not undo the others.
+    fn begin_update(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.updating
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn default_secret_store() -> Arc<dyn RuntimeSecretStore> {
@@ -964,12 +981,67 @@ struct NativeAiInner {
     conversation_turn_bindings: HashMap<String, ConversationTurnBindingOwner>,
     setup: HashMap<String, RuntimeSetupState>,
     setup_load_error: Option<String>,
+    starting: HashMap<u64, StartingSession>,
+}
+
+struct StartingSession {
+    vault_root: Option<PathBuf>,
+    discarded: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+/// A session being started. Closing its vault while the runtime is getting
+/// ready discards it and stops the process.
+pub(crate) struct SessionStart {
+    inner: Arc<Mutex<NativeAiInner>>,
+    id: u64,
+    vault_root: Option<PathBuf>,
+    discarded: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+impl SessionStart {
+    fn is_discarded(&self) -> bool {
+        *self.discarded.borrow()
+    }
+
+    fn discard(&self) {
+        self.discarded.send_replace(true);
+    }
+}
+
+impl Drop for SessionStart {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.inner.lock() {
+            state.starting.remove(&self.id);
+        }
+    }
+}
+
+/// Runtime processes whose sessions were already removed.
+pub(crate) struct StoppingRuntimes(Vec<AcpSessionHandle>);
+
+impl StoppingRuntimes {
+    pub(crate) fn finish(self) -> Result<Value, String> {
+        for handle in self.0 {
+            handle.shutdown()?;
+        }
+        Ok(json!(null))
+    }
+}
+
+/// The ACP version a runtime is driven with, decided when its command is resolved.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum AcpProtocol {
+    #[default]
+    V1,
+    /// Only the bundled Codex adapter. Custom Codex executables may predate v2.
+    V2,
 }
 
 #[derive(Clone)]
 struct AcpProcessSpec {
     program: PathBuf,
     args: Vec<String>,
+    protocol: AcpProtocol,
     cwd: PathBuf,
     env: HashMap<String, String>,
     runtime_id: String,
@@ -1011,9 +1083,7 @@ struct AcpAuthHandshakeRequest {
 #[derive(Debug, Clone)]
 struct AcpSessionHandle {
     process_id: u64,
-    /// The actor ends turns from the agent's own state, and only acknowledges a
-    /// cancellation once the turn has stopped.
-    tracks_turns: bool,
+    protocol: AcpProtocol,
     command_tx: tokio::sync::mpsc::UnboundedSender<AcpCommand>,
     prompt_capabilities: Arc<Mutex<AcpPromptCapabilities>>,
 }
@@ -1274,6 +1344,9 @@ impl NativeAi {
                 .inner
                 .lock()
                 .map_err(|error| format!("Internal AI state error: {error}"))?;
+            for starting in state.starting.values() {
+                starting.discarded.send_replace(true);
+            }
             let session_ids = state.sessions.keys().cloned().collect::<Vec<_>>();
             let mut runtime_handles = HashMap::new();
             for managed in state.sessions.drain().map(|(_, managed)| managed) {
@@ -1309,6 +1382,7 @@ impl NativeAi {
             .into_values()
             .filter_map(|handle| handle.shutdown().err())
             .collect::<Vec<_>>();
+        self.wait_for_discarded_starts();
         if errors.is_empty() {
             Ok(())
         } else {
@@ -1316,6 +1390,19 @@ impl NativeAi {
                 "Failed to stop one or more AI runtime processes: {}",
                 errors.join("; ")
             ))
+        }
+    }
+
+    /// Lets the runtimes that were still starting stop before the backend exits.
+    fn wait_for_discarded_starts(&self) {
+        let deadline = Instant::now() + DISCARDED_START_TIMEOUT;
+        while Instant::now() < deadline
+            && self
+                .inner
+                .lock()
+                .is_ok_and(|state| !state.starting.is_empty())
+        {
+            thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -1367,17 +1454,21 @@ impl NativeAi {
         if is_custom_acp_runtime_id(&runtime_id) {
             return Ok(json!(self.custom_runtimes.setup_status(&runtime_id)?));
         }
-        let state = self
-            .inner
-            .lock()
-            .map_err(|error| format!("Internal AI state error: {error}"))?;
-        if let Some(message) = state.setup_load_error.clone() {
+        let (setup, setup_load_error) = {
+            let state = self
+                .inner
+                .lock()
+                .map_err(|error| format!("Internal AI state error: {error}"))?;
+            (
+                state.setup.get(&runtime_id).cloned().unwrap_or_default(),
+                state.setup_load_error.clone(),
+            )
+        };
+        if let Some(message) = setup_load_error {
             return Ok(json!(setup_load_error_status_for(&runtime_id, message)?));
         }
-        Ok(json!(setup_status_for(
-            &runtime_id,
-            state.setup.get(&runtime_id).cloned().unwrap_or_default(),
-        )?))
+        // Checking a login can run the provider's CLI, so the state is not held.
+        Ok(json!(setup_status_for(&runtime_id, setup)?))
     }
 
     pub(crate) fn get_environment_diagnostics(&self) -> Value {
@@ -1474,16 +1565,8 @@ impl NativeAi {
                 .ok_or_else(|| "Missing argument: input".to_string())?,
         )
         .map_err(|error| error.to_string())?;
-        let (mut pending_setup, setup_load_error) = {
-            let state = self
-                .inner
-                .lock()
-                .map_err(|error| format!("Internal AI state error: {error}"))?;
-            (state.setup.clone(), state.setup_load_error.clone())
-        };
-        if setup_load_error.is_some() {
-            pending_setup = self.setup_store.load().map_err(runtime_setup_load_error)?;
-        }
+        let _updating = self.setup_store.begin_update();
+        let mut pending_setup = self.stored_setup()?;
         let setup = pending_setup.entry(runtime_id.clone()).or_default();
 
         if let Some(custom_binary_path) = input.custom_binary_path.clone() {
@@ -1535,17 +1618,22 @@ impl NativeAi {
             let spec = acp_process_spec(&runtime_id, &setup, cwd)?;
             run_acp_auth(spec, method_id.clone())?;
 
-            let mut state = self
-                .inner
-                .lock()
-                .map_err(|error| format!("Internal AI state error: {error}"))?;
-            let setup = state.setup.entry(runtime_id.clone()).or_default();
-            setup.auth_method = Some(method_id.clone());
-            setup.auth_ready = true;
-            setup.message = None;
-            return Ok(json!(setup_status_for(&runtime_id, setup.clone())?));
+            let _updating = self.setup_store.begin_update();
+            let setup = {
+                let mut state = self
+                    .inner
+                    .lock()
+                    .map_err(|error| format!("Internal AI state error: {error}"))?;
+                let setup = state.setup.entry(runtime_id.clone()).or_default();
+                setup.auth_method = Some(method_id.clone());
+                setup.auth_ready = true;
+                setup.message = None;
+                setup.clone()
+            };
+            return Ok(json!(setup_status_for(&runtime_id, setup)?));
         }
 
+        let _updating = self.setup_store.begin_update();
         let mut state = self
             .inner
             .lock()
@@ -1558,7 +1646,22 @@ impl NativeAi {
         } else {
             Some(ELECTRON_AI_INTERACTIVE_AUTH_UNAVAILABLE.to_string())
         };
-        Ok(json!(setup_status_for(&runtime_id, setup.clone())?))
+        let setup = setup.clone();
+        drop(state);
+        Ok(json!(setup_status_for(&runtime_id, setup)?))
+    }
+
+    fn stored_setup(&self) -> Result<HashMap<String, RuntimeSetupState>, String> {
+        {
+            let state = self
+                .inner
+                .lock()
+                .map_err(|error| format!("Internal AI state error: {error}"))?;
+            if state.setup_load_error.is_none() {
+                return Ok(state.setup.clone());
+            }
+        }
+        self.setup_store.load().map_err(runtime_setup_load_error)
     }
 
     pub(crate) fn logout(&self, args: &Value) -> Result<Value, String> {
@@ -1566,25 +1669,15 @@ impl NativeAi {
         validate_runtime_id(&runtime_id)?;
         let cwd = resolve_auth_terminal_cwd(args.get("vaultPath").and_then(Value::as_str))?;
 
-        let (setup_snapshot, setup_load_error) = {
-            let state = self
-                .inner
-                .lock()
-                .map_err(|error| format!("Internal AI state error: {error}"))?;
-            (state.setup.clone(), state.setup_load_error.clone())
-        };
-        let mut pending_setup = if setup_load_error.is_some() {
-            self.setup_store.load().map_err(runtime_setup_load_error)?
-        } else {
-            setup_snapshot
-        };
-        let setup_for_logout = pending_setup.get(&runtime_id).cloned().unwrap_or_default();
-
-        if should_run_acp_logout(&runtime_id, &setup_for_logout) {
-            let spec = acp_process_spec(&runtime_id, &setup_for_logout, cwd)?;
+        let setup = self.stored_setup()?.remove(&runtime_id).unwrap_or_default();
+        if should_run_acp_logout(&runtime_id, &setup) {
+            let spec = acp_process_spec(&runtime_id, &setup, cwd)?;
             run_acp_logout(spec)?;
         }
 
+        // Signing out takes a while. Start again from the setup of this moment.
+        let _updating = self.setup_store.begin_update();
+        let mut pending_setup = self.stored_setup()?;
         let setup = pending_setup.entry(runtime_id.clone()).or_default();
         clear_runtime_auth_state(&runtime_id, setup);
         let status = setup_status_for(&runtime_id, setup.clone())?;
@@ -1723,14 +1816,84 @@ impl NativeAi {
         Ok(json!(null))
     }
 
+    /// Call it in RPC order, so that closing the vault later discards the session.
+    pub(crate) fn begin_session_start(
+        &self,
+        vault_root: Option<PathBuf>,
+    ) -> Result<SessionStart, String> {
+        let id = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let discarded = Arc::new(tokio::sync::watch::Sender::new(false));
+        self.inner
+            .lock()
+            .map_err(|error| format!("Internal AI state error: {error}"))?
+            .starting
+            .insert(
+                id,
+                StartingSession {
+                    vault_root: vault_root.clone(),
+                    discarded: Arc::clone(&discarded),
+                },
+            );
+        Ok(SessionStart {
+            inner: Arc::clone(&self.inner),
+            id,
+            vault_root,
+            discarded,
+        })
+    }
+
+    fn register_session(
+        &self,
+        start: SessionStart,
+        session: &mut AiSession,
+        additional_roots: Vec<PathBuf>,
+        handle: Option<AcpSessionHandle>,
+    ) -> Result<(), String> {
+        session.status = AiSessionStatus::Idle;
+        let discarded = {
+            let mut state = self
+                .inner
+                .lock()
+                .map_err(|error| format!("Internal AI state error: {error}"))?;
+            // Vaults are closed under the same lock, so this cannot change here.
+            let discarded = start.is_discarded();
+            if !discarded {
+                state.sessions.insert(
+                    session.session_id.clone(),
+                    ManagedAiSession {
+                        session: session.clone(),
+                        vault_root: start.vault_root.clone(),
+                        additional_roots,
+                        runtime_handle: handle.clone(),
+                        active_turn_id: None,
+                    },
+                );
+                touch_session(&mut state, &session.session_id);
+            }
+            discarded
+        };
+        if discarded {
+            if let Some(handle) = handle {
+                // The process may already be gone.
+                let _ = handle.shutdown();
+            }
+            return Err(DISCARDED_START_MESSAGE.to_string());
+        }
+        self.emit_session(AI_SESSION_CREATED_EVENT, session);
+        if let Some(handle) = handle {
+            handle.announce_registered();
+        }
+        Ok(())
+    }
+
     pub(crate) fn create_session(
         &self,
         args: &Value,
-        vault_root: Option<PathBuf>,
+        start: SessionStart,
     ) -> Result<Value, String> {
         let input: AiCreateSessionInput = input_from_args(args)?;
         let normalized = normalize_additional_roots(input.additional_roots);
-        let vault_root_for_spec = vault_root.clone().ok_or_else(|| {
+        let vault_root = start.vault_root.clone().ok_or_else(|| {
             "An open vault is required to start an AI runtime session.".to_string()
         })?;
         let (spec, setup, custom_identity) = if is_custom_acp_runtime_id(&input.runtime_id) {
@@ -1741,7 +1904,7 @@ impl NativeAi {
                 launch.launch_fingerprint.clone(),
             );
             (
-                custom_acp_process_spec(launch, vault_root_for_spec),
+                custom_acp_process_spec(launch, vault_root),
                 RuntimeSetupState::default(),
                 Some(identity),
             )
@@ -1757,7 +1920,7 @@ impl NativeAi {
                     .cloned()
                     .unwrap_or_default()
             };
-            let spec = acp_process_spec(&input.runtime_id, &setup, vault_root_for_spec)?;
+            let spec = acp_process_spec(&input.runtime_id, &setup, vault_root)?;
             (spec, setup, None)
         };
         let created = match start_acp_session(
@@ -1766,6 +1929,7 @@ impl NativeAi {
                 additional_directories: normalized.kept.clone(),
             },
             self.acp_actor_context(),
+            &start,
         ) {
             Ok(created) => created,
             Err(error) => {
@@ -1791,71 +1955,36 @@ impl NativeAi {
             session.runtime_launch_fingerprint = Some(launch_fingerprint);
         }
 
-        let mut state = self
-            .inner
-            .lock()
-            .map_err(|error| format!("Internal AI state error: {error}"))?;
-        session.status = AiSessionStatus::Idle;
-        state.sessions.insert(
-            session.session_id.clone(),
-            ManagedAiSession {
-                session: session.clone(),
-                vault_root,
-                additional_roots: normalized.kept,
-                runtime_handle: Some(handle.clone()),
-                active_turn_id: None,
-            },
-        );
-        touch_session(&mut state, &session.session_id);
-        drop(state);
-
-        self.emit_session(AI_SESSION_CREATED_EVENT, &session);
-        handle.announce_registered();
+        self.register_session(start, &mut session, normalized.kept, Some(handle))?;
         Ok(json!(session))
     }
 
     pub(crate) fn load_runtime_session(
         &self,
         args: &Value,
-        vault_root: Option<PathBuf>,
+        start: SessionStart,
     ) -> Result<Value, String> {
         let input: AiRuntimeSessionInput = input_from_args(args)?;
         let normalized = normalize_additional_roots(input.additional_roots);
         let mut session = new_session_with_id(&input.runtime_id, input.session_id)?;
         session.additional_roots = additional_roots_to_strings(&normalized.kept);
         session.discarded_additional_roots = normalized.discarded.clone();
-        let mut state = self
-            .inner
-            .lock()
-            .map_err(|error| format!("Internal AI state error: {error}"))?;
-        state.sessions.insert(
-            session.session_id.clone(),
-            ManagedAiSession {
-                session: session.clone(),
-                vault_root,
-                additional_roots: normalized.kept,
-                runtime_handle: None,
-                active_turn_id: None,
-            },
-        );
-        touch_session(&mut state, &session.session_id);
-        drop(state);
-        self.emit_session("ai://session-created", &session);
+        self.register_session(start, &mut session, normalized.kept, None)?;
         Ok(json!(session))
     }
 
     pub(crate) fn resume_runtime_session(
         &self,
         args: &Value,
-        vault_root: Option<PathBuf>,
+        start: SessionStart,
     ) -> Result<Value, String> {
-        self.restore_runtime_session(args, vault_root, false)
+        self.restore_runtime_session(args, start, false)
     }
 
     fn restore_runtime_session(
         &self,
         args: &Value,
-        vault_root: Option<PathBuf>,
+        start: SessionStart,
         fork: bool,
     ) -> Result<Value, String> {
         let input: AiRuntimeSessionInput = input_from_args(args)?;
@@ -1867,7 +1996,7 @@ impl NativeAi {
             ));
         }
 
-        let vault_root_for_spec = vault_root.clone().ok_or_else(|| {
+        let vault_root = start.vault_root.clone().ok_or_else(|| {
             "An open vault is required to resume an AI runtime session.".to_string()
         })?;
         let setup = {
@@ -1881,7 +2010,7 @@ impl NativeAi {
                 .cloned()
                 .unwrap_or_default()
         };
-        let spec = acp_process_spec(&input.runtime_id, &setup, vault_root_for_spec)?;
+        let spec = acp_process_spec(&input.runtime_id, &setup, vault_root)?;
         let start_mode = if fork {
             AcpSessionStartMode::Fork {
                 session_id: input.session_id,
@@ -1898,7 +2027,7 @@ impl NativeAi {
                 additional_directories: normalized.kept.clone(),
             }
         };
-        let created = match start_acp_session(spec, start_mode, self.acp_actor_context()) {
+        let created = match start_acp_session(spec, start_mode, self.acp_actor_context(), &start) {
             Ok(created) => created,
             Err(error) => {
                 if let Err(update_error) = self.invalidate_auth_after_session_start_error(
@@ -1917,33 +2046,14 @@ impl NativeAi {
         let handle = created.handle;
         session.discarded_additional_roots = normalized.discarded.clone();
 
-        let mut state = self
-            .inner
-            .lock()
-            .map_err(|error| format!("Internal AI state error: {error}"))?;
-        session.status = AiSessionStatus::Idle;
-        state.sessions.insert(
-            session.session_id.clone(),
-            ManagedAiSession {
-                session: session.clone(),
-                vault_root,
-                additional_roots: normalized.kept,
-                runtime_handle: Some(handle.clone()),
-                active_turn_id: None,
-            },
-        );
-        touch_session(&mut state, &session.session_id);
-        drop(state);
-
-        self.emit_session("ai://session-created", &session);
-        handle.announce_registered();
+        self.register_session(start, &mut session, normalized.kept, Some(handle))?;
         Ok(json!(session))
     }
 
     pub(crate) fn continue_custom_runtime_session(
         &self,
         args: &Value,
-        vault_root: Option<PathBuf>,
+        start: SessionStart,
     ) -> Result<Value, String> {
         const CHANGED_MESSAGE: &str = "This custom runtime definition changed since the chat was created. Continue with the modified configuration?";
         const MISSING_MESSAGE: &str = "This custom ACP runtime is no longer available. Restore it in Settings or start a new chat with another runtime.";
@@ -1989,7 +2099,7 @@ impl NativeAi {
             ));
         }
 
-        let vault_root_for_spec = vault_root.clone().ok_or_else(|| {
+        let vault_root = start.vault_root.clone().ok_or_else(|| {
             "An open vault is required to continue an AI runtime session.".to_string()
         })?;
         let launch = self.custom_runtimes.resolve_launch(&input.runtime_id)?;
@@ -2026,9 +2136,10 @@ impl NativeAi {
             AcpContinuationStrategy::NewSessionOnly => unreachable!(),
         };
         let created = match start_acp_session(
-            custom_acp_process_spec(launch, vault_root_for_spec),
+            custom_acp_process_spec(launch, vault_root),
             start_mode,
             self.acp_actor_context(),
+            &start,
         ) {
             Ok(created) => created,
             Err(AcpSessionStartError::ContinuationUnavailable(_)) => {
@@ -2043,26 +2154,7 @@ impl NativeAi {
         session.runtime_display_name = Some(identity.0);
         session.runtime_revision = Some(identity.1);
         session.runtime_launch_fingerprint = Some(identity.2);
-        session.status = AiSessionStatus::Idle;
-
-        let mut state = self
-            .inner
-            .lock()
-            .map_err(|error| format!("Internal AI state error: {error}"))?;
-        state.sessions.insert(
-            session.session_id.clone(),
-            ManagedAiSession {
-                session: session.clone(),
-                vault_root,
-                additional_roots: normalized.kept,
-                runtime_handle: Some(created.handle),
-                active_turn_id: None,
-            },
-        );
-        touch_session(&mut state, &session.session_id);
-        drop(state);
-
-        self.emit_session(AI_SESSION_CREATED_EVENT, &session);
+        self.register_session(start, &mut session, normalized.kept, Some(created.handle))?;
         Ok(json!(CustomRuntimeContinuationResult::Connected {
             session: Box::new(session),
         }))
@@ -2071,10 +2163,10 @@ impl NativeAi {
     pub(crate) fn fork_runtime_session(
         &self,
         args: &Value,
-        vault_root: Option<PathBuf>,
+        start: SessionStart,
     ) -> Result<Value, String> {
         let input: AiRuntimeSessionInput = input_from_args(args)?;
-        if input.runtime_id == CODEX_RUNTIME_ID && vault_root.is_some() {
+        if input.runtime_id == CODEX_RUNTIME_ID && start.vault_root.is_some() {
             let setup = self
                 .inner
                 .lock()
@@ -2084,31 +2176,15 @@ impl NativeAi {
                 .cloned()
                 .unwrap_or_default();
             let resolved = resolve_acp_command(CODEX_RUNTIME_ID, &setup);
-            if codex_v2::is_packaged(&resolved.args) {
-                return self.restore_runtime_session(args, vault_root, true);
+            if resolved.protocol == AcpProtocol::V2 {
+                return self.restore_runtime_session(args, start, true);
             }
         }
         let normalized = normalize_additional_roots(input.additional_roots);
         let mut session = new_session(&input.runtime_id)?;
         session.additional_roots = additional_roots_to_strings(&normalized.kept);
         session.discarded_additional_roots = normalized.discarded.clone();
-        let mut state = self
-            .inner
-            .lock()
-            .map_err(|error| format!("Internal AI state error: {error}"))?;
-        state.sessions.insert(
-            session.session_id.clone(),
-            ManagedAiSession {
-                session: session.clone(),
-                vault_root,
-                additional_roots: normalized.kept,
-                runtime_handle: None,
-                active_turn_id: None,
-            },
-        );
-        touch_session(&mut state, &session.session_id);
-        drop(state);
-        self.emit_session("ai://session-created", &session);
+        self.register_session(start, &mut session, normalized.kept, None)?;
         Ok(json!(session))
     }
 
@@ -2187,7 +2263,7 @@ impl NativeAi {
     pub(crate) fn send_message(
         &self,
         args: &Value,
-        history_storage: &crate::ai_history::AiHistoryStorageService,
+        history_storage: &Mutex<crate::ai_history::AiHistoryStorageService>,
     ) -> Result<Value, String> {
         let session_id = required_string(args, &["sessionId", "session_id"])?;
         let content = required_string(args, &["content"])?;
@@ -2346,7 +2422,7 @@ impl NativeAi {
             {
                 return Err("The AI session was replaced during cancellation.".into());
             }
-            if handle.is_some_and(|handle| handle.tracks_turns) {
+            if handle.is_some_and(|handle| handle.tracks_turns()) {
                 // The actor already recorded the end of the turn. Another one may
                 // have started since, so do not report this session as idle.
                 return Ok(json!(managed.session));
@@ -2479,14 +2555,20 @@ impl NativeAi {
         Ok(json!(null))
     }
 
-    pub(crate) fn delete_runtime_sessions_for_vault(
+    /// Removes the sessions at once. Only stopping their processes is left to wait for.
+    pub(crate) fn remove_runtime_sessions_for_vault(
         &self,
         vault_root: Option<PathBuf>,
-    ) -> Result<Value, String> {
+    ) -> Result<StoppingRuntimes, String> {
         let mut state = self
             .inner
             .lock()
             .map_err(|error| format!("Internal AI state error: {error}"))?;
+        for starting in state.starting.values() {
+            if starting.vault_root == vault_root {
+                starting.discarded.send_replace(true);
+            }
+        }
         let session_ids = state
             .sessions
             .iter()
@@ -2509,10 +2591,7 @@ impl NativeAi {
             self.tool_diffs.clear_session(&session_id);
         }
         drop(state);
-        for handle in shutdown_handles.into_values() {
-            handle.shutdown()?;
-        }
-        Ok(json!(null))
+        Ok(StoppingRuntimes(shutdown_handles.into_values().collect()))
     }
 
     pub(crate) fn register_file_baseline(&self, args: &Value) -> Result<Value, String> {
@@ -2581,16 +2660,8 @@ impl NativeAi {
         method_id: &str,
         setup: RuntimeSetupState,
     ) -> Result<(), String> {
-        let (mut pending_setup, setup_load_error) = {
-            let state = self
-                .inner
-                .lock()
-                .map_err(|error| format!("Internal AI state error: {error}"))?;
-            (state.setup.clone(), state.setup_load_error.clone())
-        };
-        if setup_load_error.is_some() {
-            pending_setup = self.setup_store.load().map_err(runtime_setup_load_error)?;
-        }
+        let _updating = self.setup_store.begin_update();
+        let mut pending_setup = self.stored_setup()?;
 
         let pending = pending_setup.entry(runtime_id.to_string()).or_default();
         *pending = setup;
@@ -2629,16 +2700,8 @@ impl NativeAi {
             return Ok(());
         }
 
-        let (mut pending_setup, setup_load_error) = {
-            let state = self
-                .inner
-                .lock()
-                .map_err(|error| format!("Internal AI state error: {error}"))?;
-            (state.setup.clone(), state.setup_load_error.clone())
-        };
-        if setup_load_error.is_some() {
-            pending_setup = self.setup_store.load().map_err(runtime_setup_load_error)?;
-        }
+        let _updating = self.setup_store.begin_update();
+        let mut pending_setup = self.stored_setup()?;
 
         let setup = pending_setup.entry(runtime_id.to_string()).or_default();
         if let Some(method) = claude_method {
@@ -3026,7 +3089,7 @@ impl NativeAi {
 fn resolve_managed_attachment_inputs(
     attachments: &mut [AiAttachmentInput],
     vault_root: Option<&Path>,
-    history_storage: &crate::ai_history::AiHistoryStorageService,
+    history_storage: &Mutex<crate::ai_history::AiHistoryStorageService>,
 ) -> Result<(), String> {
     for attachment in attachments {
         let Some(attachment_id) = attachment.managed_attachment_id.as_deref() else {
@@ -3045,8 +3108,10 @@ fn resolve_managed_attachment_inputs(
         }
         let vault_root = vault_root
             .ok_or_else(|| "Managed attachments require an open vault session.".to_string())?;
-        let (bytes, file_name, mime_type) =
-            history_storage.resolve_managed_attachment_for_runtime(vault_root, attachment_id)?;
+        let (bytes, file_name, mime_type) = history_storage
+            .lock()
+            .map_err(|error| format!("Internal AI history state error: {error}"))?
+            .resolve_managed_attachment_for_runtime(vault_root, attachment_id)?;
         if let Some(declared_file_name) = attachment.file_name.as_deref() {
             if declared_file_name != file_name {
                 return Err("Managed attachment file name does not match its blob.".to_string());
@@ -3077,7 +3142,7 @@ impl TurnCancellation {
     pub(crate) fn waits_for_turn(&self) -> bool {
         self.handle
             .as_ref()
-            .is_some_and(|handle| handle.tracks_turns)
+            .is_some_and(|handle| handle.tracks_turns())
     }
 
     pub(crate) fn finish(self) -> Result<Value, String> {
@@ -3191,6 +3256,12 @@ impl AcpRequestError {
 }
 
 impl AcpSessionHandle {
+    /// With v2 the actor ends turns from the agent's own state, and only
+    /// acknowledges a cancellation once the turn has stopped.
+    fn tracks_turns(&self) -> bool {
+        self.protocol == AcpProtocol::V2
+    }
+
     fn request<T>(
         &self,
         build: impl FnOnce(mpsc::Sender<Result<T, String>>) -> AcpCommand,
@@ -3295,6 +3366,7 @@ struct NativeAcpClient {
     url_elicitation_waiters: Arc<Mutex<HashMap<String, UrlElicitationWaiter>>>,
     completed_url_elicitations: Arc<Mutex<VecDeque<String>>>,
     directed_messages: Arc<Mutex<HashSet<(String, String)>>>,
+    turns: Arc<Mutex<HashMap<String, turns::TurnState>>>,
     suppressed_status_tool_calls: Arc<Mutex<HashSet<String>>>,
     tool_diffs: ToolDiffState,
     agent_writes: AgentWriteTracker,
@@ -4500,110 +4572,6 @@ impl NativeAcpClient {
         Ok(())
     }
 
-    fn child_update(
-        &self,
-        parent: &str,
-        update: agent_client_protocol::v1::schema::SubagentUpdate,
-        background_count: Option<usize>,
-    ) {
-        use agent_client_protocol::v1::schema::StateUpdate;
-        let child = update.session_id.0.to_string();
-        let title = update.title.as_opt_ref().map(|t| t.cloned());
-        let cwd = update.cwd.as_opt_ref().and_then(|reported| {
-            reported
-                .cloned()
-                .or_else(|| self.tool_diffs.session_cwd(parent))
-        });
-        let Some(registered) = self.register_child(
-            parent.into(),
-            child.clone(),
-            title.clone().flatten(),
-            cwd.clone(),
-            None,
-            None,
-        ) else {
-            return;
-        };
-        if registered.parent_session_id.as_deref() != Some(parent) {
-            return;
-        }
-        let id = registered.session_id;
-        if let Some(cwd) = cwd {
-            self.tool_diffs.register_session_cwd(&id, cwd);
-        }
-        let state = update.state.as_opt_ref().flatten();
-        let mut failure = None;
-        let mut turn_ended = false;
-        let snapshot = {
-            let Ok(mut inner) = self.session_state.lock() else {
-                return;
-            };
-            let Some(managed) = inner.sessions.get_mut(&id) else {
-                return;
-            };
-            let session = &mut managed.session;
-            if let Some(title) = title {
-                session.title = title;
-            }
-            if let Some(caps) = update.capabilities.as_opt_ref() {
-                session.can_cancel_subagent = caps.is_some_and(|caps| caps.cancel.is_some());
-            }
-            // The parent and the child both report the same transition.
-            let was_idle = session.subagent_state.as_deref() == Some("idle");
-            let had_failed = session.subagent_stop_reason.as_deref() == Some("error");
-            if update.state.as_opt_ref().is_some() {
-                session.subagent_background_count = background_count;
-                session.subagent_state = None;
-            }
-            if let Some(state) = state {
-                session.subagent_state = Some(
-                    match state {
-                        StateUpdate::Running(_) => "running",
-                        StateUpdate::RequiresAction(_) => "requires_action",
-                        StateUpdate::Idle(idle) => {
-                            let idle = json!(idle);
-                            if let Some(reason) = idle["stopReason"].as_str() {
-                                if reason == "error" && !(was_idle && had_failed) {
-                                    failure = Some(turn_failure_message(&idle));
-                                }
-                                session.subagent_stop_reason = Some(reason.to_owned());
-                            }
-                            // A later idle snapshot must not clear a reported failure.
-                            turn_ended =
-                                failure.is_some() || session.status != AiSessionStatus::Error;
-                            "idle"
-                        }
-                        _ => "unknown",
-                    }
-                    .into(),
-                );
-            }
-            session.clone()
-        };
-        self.emit(AI_SESSION_UPDATED_EVENT, snapshot);
-        match state {
-            Some(StateUpdate::Running(_) | StateUpdate::RequiresAction(_)) => {
-                self.begin_session_turn(&id, None)
-            }
-            Some(StateUpdate::Idle(_)) if turn_ended => self.end_session_turn(&id, None),
-            _ => {}
-        }
-        if let Some(message) = failure {
-            if let Ok(mut inner) = self.session_state.lock() {
-                if let Some(managed) = inner.sessions.get_mut(&id) {
-                    managed.session.status = AiSessionStatus::Error;
-                }
-            }
-            self.emit(
-                AI_SESSION_ERROR_EVENT,
-                AiSessionErrorPayload {
-                    session_id: Some(id),
-                    message,
-                },
-            );
-        }
-    }
-
     fn directed_message(
         &self,
         session_id: &str,
@@ -4688,7 +4656,9 @@ impl NativeAcpClient {
             return Ok(());
         }
         match args.update {
-            SessionUpdate::SubagentUpdate(update) => self.child_update(&session_id, update, None),
+            SessionUpdate::SubagentUpdate(update) => {
+                self.child_update(&session_id, codex_v2::decode(json!(update))?);
+            }
             SessionUpdate::SessionMessage(message) => self.directed_message(&session_id, message),
             SessionUpdate::UserMessageChunk(ContentChunk {
                 content: ContentBlock::Text(text),
@@ -4897,20 +4867,29 @@ fn remember_prompt_capabilities(
     }
 }
 
+/// Never resolves for a session that got to be registered.
+async fn session_start_discarded(mut discarded: tokio::sync::watch::Receiver<bool>) {
+    if discarded.wait_for(|discarded| *discarded).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
 fn start_acp_session(
     spec: AcpProcessSpec,
     start_mode: AcpSessionStartMode,
     context: AcpActorContext,
+    start: &SessionStart,
 ) -> Result<CreatedAcpSession, AcpSessionStartError> {
     validate_acp_process_spec(&spec).map_err(AcpSessionStartError::Other)?;
     let (command_tx, command_rx) = tokio::sync::mpsc::unbounded_channel::<AcpCommand>();
     let (created_tx, created_rx) = mpsc::channel();
     let handle = AcpSessionHandle {
         process_id: ACP_PROCESS_COUNTER.fetch_add(1, Ordering::Relaxed),
-        tracks_turns: spec.runtime_id == CODEX_RUNTIME_ID && codex_v2::is_packaged(&spec.args),
+        protocol: spec.protocol,
         command_tx: command_tx.clone(),
         prompt_capabilities: Arc::clone(&context.prompt_capabilities),
     };
+    let discarded = start.discarded.subscribe();
     thread::spawn(move || {
         let runtime = match Builder::new_current_thread().enable_all().build() {
             Ok(runtime) => runtime,
@@ -4922,17 +4901,25 @@ fn start_acp_session(
             }
         };
         runtime.block_on(async move {
-            run_acp_actor(spec, start_mode, context, command_rx, created_tx).await;
+            tokio::select! {
+                _ = run_acp_actor(spec, start_mode, context, command_rx, created_tx) => {}
+                // Dropping the actor kills its process.
+                _ = session_start_discarded(discarded) => {}
+            }
         });
     });
     let session = created_rx
         .recv_timeout(ACP_SESSION_START_TIMEOUT)
         .map_err(|error| {
             AcpSessionStartError::Other(match error {
-                mpsc::RecvTimeoutError::Timeout => format!(
-                    "Timed out waiting for the AI runtime to create a session after {} seconds.",
-                    ACP_SESSION_START_TIMEOUT.as_secs()
-                ),
+                _ if start.is_discarded() => DISCARDED_START_MESSAGE.to_string(),
+                mpsc::RecvTimeoutError::Timeout => {
+                    start.discard();
+                    format!(
+                        "Timed out waiting for the AI runtime to create a session after {} seconds.",
+                        ACP_SESSION_START_TIMEOUT.as_secs()
+                    )
+                }
                 mpsc::RecvTimeoutError::Disconnected => {
                     "AI runtime session startup disconnected before responding.".to_string()
                 }
@@ -5016,14 +5003,6 @@ async fn send_acp_authenticate_request(
     }
     connection.send_request(request).block_task().await?;
     Ok(())
-}
-
-fn turn_failure_message(idle: &Value) -> String {
-    idle["error"]["message"]
-        .as_str()
-        .filter(|message| !message.trim().is_empty())
-        .unwrap_or("Codex failed to complete the turn.")
-        .to_owned()
 }
 
 // Keep persisted method names stable and accept custom adapters with the legacy IDs.
@@ -5126,7 +5105,7 @@ fn apply_acp_process_environment(command: &mut Command, spec: &AcpProcessSpec) {
         command.env(key, value);
     }
     if spec.runtime_id == CODEX_RUNTIME_ID {
-        if codex_v2::is_packaged(&spec.args) {
+        if spec.protocol == AcpProtocol::V2 {
             // The upstream protocol trace includes login request payloads.
             command
                 .env_remove("APP_SERVER_LOGS")
@@ -5392,8 +5371,7 @@ async fn run_acp_actor_inner(
     command.stderr(std::process::Stdio::piped());
     command.kill_on_drop(true);
     apply_acp_process_environment(&mut command, &spec);
-    if spec.runtime_id == CODEX_RUNTIME_ID
-        && codex_v2::is_packaged(&spec.args)
+    if spec.protocol == AcpProtocol::V2
         && matches!(
             spec.auth_method.as_deref(),
             Some("openai-api-key" | "codex-api-key")
@@ -5445,6 +5423,7 @@ async fn run_acp_actor_inner(
         url_elicitation_waiters: Arc::clone(&context.elicitations.url_elicitation_waiters),
         completed_url_elicitations: Arc::clone(&context.elicitations.completed_url_elicitations),
         directed_messages: Default::default(),
+        turns: Default::default(),
         suppressed_status_tool_calls: Arc::new(Mutex::new(HashSet::new())),
         tool_diffs: context.shared.tool_diffs.clone(),
         agent_writes: context.shared.agent_writes.clone(),
@@ -5466,7 +5445,7 @@ async fn run_acp_actor_inner(
     let created_tx_for_capability_error = created_tx.clone();
 
     // Custom executables can still implement the original v1 protocol.
-    let result = if spec.runtime_id == CODEX_RUNTIME_ID && codex_v2::is_packaged(&spec.args) {
+    let result = if spec.protocol == AcpProtocol::V2 {
         codex_v2::run(
             transport,
             spec,
@@ -8041,6 +8020,7 @@ fn custom_acp_process_spec(launch: CustomAcpLaunchSnapshot, cwd: PathBuf) -> Acp
     AcpProcessSpec {
         program: launch.program.clone(),
         args: launch.args.clone(),
+        protocol: AcpProtocol::V1,
         cwd,
         env: launch.env.clone().into_iter().collect(),
         runtime_id: launch.runtime_id.clone(),
@@ -8113,6 +8093,7 @@ fn acp_process_spec(
     Ok(AcpProcessSpec {
         program,
         args: resolved.args,
+        protocol: resolved.protocol,
         cwd,
         env,
         runtime_id: runtime_id.to_string(),
@@ -8174,6 +8155,7 @@ fn grok_acp_auth_meta() -> Meta {
 struct ResolvedAcpCommand {
     program: Option<PathBuf>,
     args: Vec<String>,
+    protocol: AcpProtocol,
     display: Option<String>,
     source: AiRuntimeBinarySource,
 }
@@ -8225,6 +8207,7 @@ fn resolve_base_acp_command(runtime_id: &str, setup: &RuntimeSetupState) -> Reso
                 program: Some(PathBuf::from("node")),
                 args: vec![entry.display().to_string()],
                 // Keep the serialized local-runtime source compatible with saved UI state.
+                protocol: AcpProtocol::V1,
                 source: AiRuntimeBinarySource::Vendor,
             };
         }
@@ -8238,6 +8221,7 @@ fn resolve_base_acp_command(runtime_id: &str, setup: &RuntimeSetupState) -> Reso
                 display: Some(entry.display().to_string()),
                 program: Some(PathBuf::from("node")),
                 args: vec![entry.display().to_string()],
+                protocol: AcpProtocol::V1,
                 source: AiRuntimeBinarySource::Vendor,
             };
         }
@@ -8248,6 +8232,7 @@ fn resolve_base_acp_command(runtime_id: &str, setup: &RuntimeSetupState) -> Reso
             display: Some(path.display().to_string()),
             program: Some(path),
             args: Vec::new(),
+            protocol: AcpProtocol::V1,
             source: AiRuntimeBinarySource::Env,
         };
     }
@@ -8257,6 +8242,7 @@ fn resolve_base_acp_command(runtime_id: &str, setup: &RuntimeSetupState) -> Reso
             display: Some(path.display().to_string()),
             program: Some(path),
             args: Vec::new(),
+            protocol: AcpProtocol::V1,
             source: AiRuntimeBinarySource::Env,
         };
     }
@@ -8268,6 +8254,7 @@ fn resolve_base_acp_command(runtime_id: &str, setup: &RuntimeSetupState) -> Reso
             .custom_binary_path
             .clone()
             .or_else(|| Some(default_executable_name(runtime_id).to_string())),
+        protocol: AcpProtocol::V1,
         source: AiRuntimeBinarySource::Missing,
     }
 }
@@ -8281,6 +8268,7 @@ fn codex_node_command(
         display: Some(entry.display().to_string()),
         program: Some(node),
         args: vec![entry.display().to_string()],
+        protocol: AcpProtocol::V2,
         source,
     }
 }
@@ -8318,6 +8306,7 @@ fn resolve_packaged_acp_command(runtime_id: &str) -> Option<ResolvedAcpCommand> 
                     display: Some(entry.display().to_string()),
                     program: Some(node),
                     args: vec![entry.display().to_string()],
+                    protocol: AcpProtocol::V1,
                     source: AiRuntimeBinarySource::Bundled,
                 });
             }
@@ -8329,6 +8318,7 @@ fn resolve_packaged_acp_command(runtime_id: &str) -> Option<ResolvedAcpCommand> 
                 display: Some(binary.display().to_string()),
                 program: Some(binary),
                 args: Vec::new(),
+                protocol: AcpProtocol::V1,
                 source: AiRuntimeBinarySource::Bundled,
             })
         }
@@ -8348,6 +8338,7 @@ fn resolve_packaged_acp_command(runtime_id: &str) -> Option<ResolvedAcpCommand> 
                     display: Some(entry.display().to_string()),
                     program: Some(node),
                     args: vec![entry.display().to_string()],
+                    protocol: AcpProtocol::V1,
                     source: AiRuntimeBinarySource::Bundled,
                 },
             )
@@ -8596,6 +8587,7 @@ fn resolve_command_candidate(raw: &str, source: AiRuntimeBinarySource) -> Resolv
             program: None,
             args: Vec::new(),
             display: None,
+            protocol: AcpProtocol::V1,
             source,
         };
     }
@@ -8607,6 +8599,7 @@ fn resolve_command_candidate(raw: &str, source: AiRuntimeBinarySource) -> Resolv
             program,
             args: Vec::new(),
             display: Some(path.display().to_string()),
+            protocol: AcpProtocol::V1,
             source,
         };
     }
@@ -8615,6 +8608,7 @@ fn resolve_command_candidate(raw: &str, source: AiRuntimeBinarySource) -> Resolv
             program: Some(path.clone()),
             args: Vec::new(),
             display: Some(path.display().to_string()),
+            protocol: AcpProtocol::V1,
             source,
         };
     }
@@ -8622,6 +8616,7 @@ fn resolve_command_candidate(raw: &str, source: AiRuntimeBinarySource) -> Resolv
         program: None,
         args: Vec::new(),
         display: Some(trimmed.to_string()),
+        protocol: AcpProtocol::V1,
         source,
     }
 }
@@ -11115,6 +11110,7 @@ fn mark_runtime_auth_verified(
     runtime_id: &str,
     method_id: &str,
 ) {
+    let _updating = setup_store.map(RuntimeSetupStore::begin_update);
     let setup_to_save = session_state.lock().ok().map(|mut state| {
         let setup = state.setup.entry(runtime_id.to_string()).or_default();
         setup.auth_method = Some(method_id.to_string());
@@ -11260,6 +11256,7 @@ mod tests {
             url_elicitation_waiters: Arc::new(Mutex::new(HashMap::new())),
             completed_url_elicitations: Arc::new(Mutex::new(VecDeque::new())),
             directed_messages: Default::default(),
+            turns: Default::default(),
             suppressed_status_tool_calls: Arc::new(Mutex::new(HashSet::new())),
             tool_diffs: ToolDiffState::default(),
             agent_writes: AgentWriteTracker::default(),
@@ -12203,7 +12200,9 @@ mod tests {
                         "additional_roots": null
                     }
                 }),
-                Some(temp.path().to_path_buf()),
+                native_ai
+                    .begin_session_start(Some(temp.path().to_path_buf()))
+                    .unwrap(),
             )
             .unwrap_err();
         assert!(session_error.contains("executable was not found"));
@@ -12239,13 +12238,13 @@ mod tests {
         let (second_tx, mut second_rx) = tokio::sync::mpsc::unbounded_channel();
         let first_handle = AcpSessionHandle {
             process_id: 41,
-            tracks_turns: false,
+            protocol: AcpProtocol::V1,
             command_tx: first_tx,
             prompt_capabilities: Arc::new(Mutex::new(AcpPromptCapabilities::default())),
         };
         let second_handle = AcpSessionHandle {
             process_id: 42,
-            tracks_turns: false,
+            protocol: AcpProtocol::V1,
             command_tx: second_tx,
             prompt_capabilities: Arc::new(Mutex::new(AcpPromptCapabilities::default())),
         };
@@ -12288,11 +12287,52 @@ mod tests {
             .unwrap();
         second_shutdown.join().unwrap();
         native_ai
-            .delete_runtime_sessions_for_vault(Some(vault_root))
+            .remove_runtime_sessions_for_vault(Some(vault_root))
+            .unwrap()
+            .finish()
             .unwrap();
 
         first_shutdown.join().unwrap();
         assert!(native_ai.inner.lock().unwrap().sessions.is_empty());
+    }
+
+    #[test]
+    fn closing_a_vault_discards_its_sessions_that_are_still_starting() {
+        let (tx, rx) = mpsc::channel();
+        let ai = NativeAi::new(tx);
+        let (closed, open) = (PathBuf::from("/closed"), PathBuf::from("/open"));
+        let discarded = ai.begin_session_start(Some(closed.clone())).unwrap();
+        let kept = ai.begin_session_start(Some(open)).unwrap();
+        ai.remove_runtime_sessions_for_vault(Some(closed.clone()))
+            .unwrap()
+            .finish()
+            .unwrap();
+        let reopened = ai.begin_session_start(Some(closed)).unwrap();
+
+        let (command_tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let handle = AcpSessionHandle {
+            process_id: 1,
+            protocol: AcpProtocol::V2,
+            command_tx,
+            prompt_capabilities: Default::default(),
+        };
+        let stopped = thread::spawn(move || match commands.blocking_recv() {
+            Some(AcpCommand::Shutdown { response_tx }) => response_tx.send(Ok(())).unwrap(),
+            _ => panic!("expected the discarded runtime to be stopped"),
+        });
+        let register = |id: &str, start, handle| {
+            let mut session = new_session_with_id(CODEX_RUNTIME_ID, id.into()).unwrap();
+            ai.register_session(start, &mut session, vec![], handle)
+        };
+        assert!(register("discarded", discarded, Some(handle)).is_err());
+        stopped.join().unwrap();
+        assert!(rx.try_recv().is_err());
+        register("kept", kept, None).unwrap();
+        register("reopened", reopened, None).unwrap();
+        let state = ai.inner.lock().unwrap();
+        assert_eq!(state.sessions.len(), 2);
+        assert!(!state.sessions.contains_key("discarded"));
+        assert!(state.starting.is_empty());
     }
 
     #[test]
@@ -12305,7 +12345,7 @@ mod tests {
         let (command_tx, mut command_rx) = tokio::sync::mpsc::unbounded_channel();
         let handle = AcpSessionHandle {
             process_id: 91,
-            tracks_turns: false,
+            protocol: AcpProtocol::V1,
             command_tx,
             prompt_capabilities: Arc::new(Mutex::new(AcpPromptCapabilities::default())),
         };
@@ -12351,7 +12391,7 @@ mod tests {
         drop(command_rx);
         let handle = AcpSessionHandle {
             process_id: 73,
-            tracks_turns: false,
+            protocol: AcpProtocol::V1,
             command_tx,
             prompt_capabilities: Arc::new(Mutex::new(AcpPromptCapabilities::default())),
         };
@@ -12409,7 +12449,7 @@ mod tests {
         drop(command_rx);
         let handle = AcpSessionHandle {
             process_id: 1,
-            tracks_turns: false,
+            protocol: AcpProtocol::V1,
             command_tx,
             prompt_capabilities: Arc::new(Mutex::new(AcpPromptCapabilities::default())),
         };
@@ -12425,7 +12465,7 @@ mod tests {
         let (command_tx, mut command_rx) = tokio::sync::mpsc::unbounded_channel();
         let handle = AcpSessionHandle {
             process_id: 1,
-            tracks_turns: false,
+            protocol: AcpProtocol::V1,
             command_tx,
             prompt_capabilities: Arc::new(Mutex::new(AcpPromptCapabilities::default())),
         };
@@ -12953,7 +12993,7 @@ mod tests {
                 "runtime_id": CLAUDE_RUNTIME_ID,
                 "session_id": "session-1",
             }),
-            None,
+            native_ai.begin_session_start(None).unwrap(),
         );
 
         assert!(result
@@ -13158,10 +13198,10 @@ mod tests {
     fn v2_tool_summary_uses_authoritative_output_in_the_correct_session() {
         let (tx, _rx) = mpsc::channel();
         let client = test_client(tx);
-        let turns = codex_v2::Turns::default();
+        let updates = codex_v2::Updates::default();
         let notify = |id: &str, update: Value| {
             let n = serde_json::from_value(json!({"sessionId":id,"update":update})).unwrap();
-            run_client_future(turns.notify(&client, n)).unwrap();
+            run_client_future(updates.notify(&client, n)).unwrap();
         };
         for id in ["root", "child"] {
             notify(
@@ -13187,10 +13227,10 @@ mod tests {
         let state = Arc::new(Mutex::new(NativeAiInner::default()));
         insert_test_managed_session(&state, CODEX_RUNTIME_ID, "parent");
         let client = test_client_with_state(tx, Arc::clone(&state));
-        let turns = codex_v2::Turns::default();
+        let updates = codex_v2::Updates::default();
         let notify = |id: &str, update: Value| {
             let n = serde_json::from_value(json!({"sessionId":id,"update":update})).unwrap();
-            run_client_future(turns.notify(&client, n)).unwrap();
+            run_client_future(updates.notify(&client, n)).unwrap();
         };
         for (parent, child) in [("parent", "left"), ("parent", "right"), ("left", "leaf")] {
             notify(
@@ -13237,9 +13277,9 @@ mod tests {
         assert_eq!(rx.try_iter().filter(|e| matches!(e, RpcOutput::Event{event_name,..} if event_name==AI_MESSAGE_DELTA_EVENT)).count(),2);
     }
 
-    fn v2_notify(turns: &codex_v2::Turns, client: &NativeAcpClient, id: &str, update: Value) {
+    fn v2_notify(updates: &codex_v2::Updates, client: &NativeAcpClient, id: &str, update: Value) {
         let notification = serde_json::from_value(json!({"sessionId":id,"update":update})).unwrap();
-        run_client_future(turns.notify(client, notification)).unwrap();
+        run_client_future(updates.notify(client, notification)).unwrap();
     }
 
     fn event_names(rx: &mpsc::Receiver<RpcOutput>) -> Vec<(String, Value)> {
@@ -13274,7 +13314,7 @@ mod tests {
         let state = Arc::new(Mutex::new(NativeAiInner::default()));
         insert_test_managed_session(&state, CODEX_RUNTIME_ID, "root");
         let client = test_client_with_state(tx, Arc::clone(&state));
-        let turns = codex_v2::Turns::default();
+        let updates = codex_v2::Updates::default();
         let status = || {
             state.lock().unwrap().sessions["root"]
                 .session
@@ -13288,10 +13328,10 @@ mod tests {
             json!({"sessionUpdate":"state_update","state":"unknown"}),
         ] {
             let running = json!({"sessionUpdate":"state_update","state":"running"});
-            v2_notify(&turns, &client, "root", running);
+            v2_notify(&updates, &client, "root", running);
             assert_eq!(status(), AiSessionStatus::Streaming);
-            v2_notify(&turns, &client, "root", v2_text("goal progress"));
-            v2_notify(&turns, &client, "root", end);
+            v2_notify(&updates, &client, "root", v2_text("goal progress"));
+            v2_notify(&updates, &client, "root", end);
             assert_eq!(status(), AiSessionStatus::Idle);
             let events = event_names(&rx);
             assert_eq!(completed_turns(&events), 1);
@@ -13304,7 +13344,7 @@ mod tests {
         assert_eq!(messages.len(), 2);
 
         let notice = json!({"sessionUpdate":"notice","title":"Heads up","severity":"info"});
-        v2_notify(&turns, &client, "root", notice);
+        v2_notify(&updates, &client, "root", notice);
         let events = event_names(&rx);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].0, AI_STATUS_EVENT);
@@ -13318,18 +13358,18 @@ mod tests {
         let state = Arc::new(Mutex::new(NativeAiInner::default()));
         insert_test_managed_session(&state, CODEX_RUNTIME_ID, "root");
         let client = test_client_with_state(tx, Arc::clone(&state));
-        let turns = codex_v2::Turns::default();
+        let updates = codex_v2::Updates::default();
         let running = json!({"sessionUpdate":"state_update","state":"running"});
-        v2_notify(&turns, &client, "root", running);
+        v2_notify(&updates, &client, "root", running);
         // A prompt can take over a turn that Codex started on its own.
-        assert!(turns.begin_prompted(&client, "root").is_some());
-        assert!(turns.begin_prompted(&client, "root").is_none());
+        assert!(client.begin_prompted_turn("root").is_some());
+        assert!(client.begin_prompted_turn("root").is_none());
         let snapshot = json!({"sessionUpdate":"state_update","state":"idle","background":[]});
-        v2_notify(&turns, &client, "root", snapshot);
-        v2_notify(&turns, &client, "root", v2_text("answer"));
+        v2_notify(&updates, &client, "root", snapshot);
+        v2_notify(&updates, &client, "root", v2_text("answer"));
         assert_eq!(completed_turns(&event_names(&rx)), 0);
         v2_notify(
-            &turns,
+            &updates,
             &client,
             "root",
             json!({"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}),
@@ -13342,11 +13382,11 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let state = Arc::new(Mutex::new(NativeAiInner::default()));
         let client = test_client_with_state(tx, Arc::clone(&state));
-        let mut turns = codex_v2::Turns::default();
-        turns.held = tokio::sync::Mutex::new(Some(Vec::new()));
+        let mut updates = codex_v2::Updates::default();
+        updates.held = tokio::sync::Mutex::new(Some(Vec::new()));
         for activity in ["running", "idle"] {
             v2_notify(
-                &turns,
+                &updates,
                 &client,
                 "root",
                 json!({"sessionUpdate":"subagent_update","sessionId":activity,
@@ -13355,7 +13395,7 @@ mod tests {
         }
         assert!(event_names(&rx).is_empty());
         insert_test_managed_session(&state, CODEX_RUNTIME_ID, "root");
-        run_client_future(turns.session_registered(&client));
+        run_client_future(updates.session_registered(&client));
         let state = state.lock().unwrap();
         for child in ["running", "idle"] {
             let session = &state.sessions[child].session;
@@ -13371,11 +13411,11 @@ mod tests {
         let state = Arc::new(Mutex::new(NativeAiInner::default()));
         insert_test_managed_session(&state, CODEX_RUNTIME_ID, "root");
         let client = test_client_with_state(tx, Arc::clone(&state));
-        let turns = codex_v2::Turns::default();
+        let updates = codex_v2::Updates::default();
         let status = || state.lock().unwrap().sessions["kid"].session.status.clone();
         let announce = |state: Value| {
             let update = json!({"sessionUpdate":"subagent_update","sessionId":"kid","state":state});
-            v2_notify(&turns, &client, "root", update);
+            v2_notify(&updates, &client, "root", update);
         };
         let failure = json!({"state":"idle","stopReason":"error",
             "error":{"code":-32603,"message":"Model unavailable"}});
@@ -13384,7 +13424,7 @@ mod tests {
         // The child repeats the transition, and snapshots omit its reason.
         let mut repeated = failure;
         repeated["sessionUpdate"] = json!("state_update");
-        v2_notify(&turns, &client, "kid", repeated);
+        v2_notify(&updates, &client, "kid", repeated);
         announce(json!({"state":"idle","background":[]}));
         assert_eq!(status(), AiSessionStatus::Error);
         let errors: Vec<_> = event_names(&rx)
@@ -13412,7 +13452,7 @@ mod tests {
             managed.session.status = status;
             managed.runtime_handle = Some(AcpSessionHandle {
                 process_id: 1,
-                tracks_turns: true,
+                protocol: AcpProtocol::V2,
                 command_tx: command_tx.clone(),
                 prompt_capabilities: Default::default(),
             });
@@ -14464,7 +14504,7 @@ mod tests {
                     "content": "continue",
                     "attachments": [],
                 }),
-                &crate::ai_history::AiHistoryStorageService::default(),
+                &Mutex::new(crate::ai_history::AiHistoryStorageService::default()),
             )
             .expect_err("closed child should reject direct prompts");
 
@@ -17466,7 +17506,12 @@ mod tests {
             end_line: None,
         }];
 
-        resolve_managed_attachment_inputs(&mut attachments, Some(vault.path()), &service).unwrap();
+        resolve_managed_attachment_inputs(
+            &mut attachments,
+            Some(vault.path()),
+            &Mutex::new(service),
+        )
+        .unwrap();
 
         assert_eq!(
             attachments[0].managed_bytes.as_deref(),

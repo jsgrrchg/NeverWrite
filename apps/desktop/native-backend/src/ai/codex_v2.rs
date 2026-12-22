@@ -1,17 +1,15 @@
 //! The packaged Codex adapter uses ACP v2. Keep its wire types at this boundary
 //! and share the application's permission, history and transcript projections.
+use super::turns::{Report, Stop};
 use super::*;
 use agent_client_protocol::{
     v2::{self, schema as wire},
     Error, ErrorCode, Result as AcpResult,
 };
+use std::collections::BTreeSet;
 type Connection = v2::ConnectionTo<Agent>;
 
-pub(super) fn is_packaged(args: &[String]) -> bool {
-    matches!(args, [entry] if Path::new(entry).ends_with("dist/index.js"))
-}
-
-fn decode<T: serde::de::DeserializeOwned>(value: Value) -> AcpResult<T> {
+pub(super) fn decode<T: serde::de::DeserializeOwned>(value: Value) -> AcpResult<T> {
     serde_json::from_value(value)
         .map_err(|_| Error::invalid_params().data("Unexpected Codex ACP payload"))
 }
@@ -162,10 +160,163 @@ fn permission(request: wire::RequestPermissionRequest) -> AcpResult<RequestPermi
     decode(req)
 }
 
+fn turn_failure_message(error: Option<&wire::Error>) -> String {
+    error
+        .map(|error| error.message.as_str())
+        .filter(|message| !message.trim().is_empty())
+        .unwrap_or("Codex failed to complete the turn.")
+        .to_owned()
+}
+
+/// The wire name of a tagged value, for the variants the app does not know.
+fn wire_name(value: &impl serde::Serialize, tag: &str) -> String {
+    json!(value)[tag].as_str().unwrap_or("unknown").to_owned()
+}
+
+fn report(state: &wire::StateUpdate) -> Report {
+    use wire::StateUpdate;
+    match state {
+        StateUpdate::Running(_) => Report::Running,
+        StateUpdate::RequiresAction(_) => Report::RequiresAction,
+        StateUpdate::Idle(idle) => Report::Idle(idle.stop_reason.as_ref().map(|reason| Stop {
+            reason: wire_name(reason, "stopReason"),
+            failure: match reason {
+                wire::StopReason::Error(stop) => Some(turn_failure_message(stop.error.as_deref())),
+                _ => None,
+            },
+        })),
+        StateUpdate::Unknown(_) => Report::Unknown,
+        other => {
+            log_unhandled("state", &wire_name(other, "state"));
+            Report::Unrecognized
+        }
+    }
+}
+
+/// Logs each kind once. The content may be private, so it is never included.
+fn log_unhandled(what: &str, kind: &str) {
+    static LOGGED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let first = LOGGED
+        .lock()
+        .is_ok_and(|mut logged| logged.insert(format!("{what}:{kind}")));
+    if first {
+        eprintln!("Codex sent a session {what} this version does not handle: {kind}");
+    }
+}
+
+impl NativeAcpClient {
+    /// A child announced by its parent. v1 agents send the same update.
+    pub(super) fn child_update(&self, parent: &str, update: wire::SubagentUpdate) {
+        let child = update.session_id.0.to_string();
+        let title = update.title.as_opt_ref().map(|title| title.cloned());
+        let cwd = update.cwd.as_opt_ref().and_then(|reported| {
+            reported
+                .map(|path| path.0.clone())
+                .or_else(|| self.tool_diffs.session_cwd(parent))
+        });
+        let Some(registered) = self.register_child(
+            parent.into(),
+            child,
+            title.clone().flatten(),
+            cwd.clone(),
+            None,
+            None,
+        ) else {
+            return;
+        };
+        if registered.parent_session_id.as_deref() != Some(parent) {
+            return;
+        }
+        let id = registered.session_id;
+        if let Some(cwd) = cwd {
+            self.tool_diffs.register_session_cwd(&id, cwd);
+        }
+        let session = self.update_child(&id, |session| {
+            if let Some(title) = title {
+                session.title = title;
+            }
+            if let Some(caps) = update.capabilities.as_opt_ref() {
+                session.can_cancel_subagent = caps.is_some_and(|caps| caps.cancel.is_some());
+            }
+        });
+        match update.state.as_opt_ref() {
+            Some(Some(state)) => self.child_state(&id, state),
+            // The parent withdrew its last report.
+            Some(None) => self.report_child(&id, Report::Unknown, None),
+            None => {
+                if let Some(session) = session {
+                    self.emit(AI_SESSION_UPDATED_EVENT, session);
+                }
+            }
+        }
+    }
+
+    fn child_state(&self, id: &str, state: &wire::StateUpdate) {
+        self.report_child(id, report(state), state.background().map(<[_]>::len));
+    }
+
+    fn chat_notice(&self, id: &str, notice: wire::Notice) {
+        // Codex also warns while a chat opens. Without a turn to complete it, a
+        // message would leave the chat streaming.
+        self.emit(
+            AI_STATUS_EVENT,
+            AiStatusEventPayload {
+                session_id: id.to_owned(),
+                event_id: self.next_message_id(id, "notice"),
+                kind: "notice".to_string(),
+                status: "completed".to_string(),
+                title: notice.title,
+                started_at_ms: None,
+                detail: notice.description,
+                emphasis: json!(notice.severity).as_str().unwrap_or("info").to_owned(),
+                tool_action: None,
+            },
+        );
+    }
+
+    /// Codex uses the tool call id as its terminal id. Retain the existing
+    /// activity summary without exposing terminal controls.
+    fn terminal_update(&self, id: &str, update: wire::TerminalUpdate) {
+        let key = call_state_key(id, &update.terminal_id.0);
+        match update.output.as_opt_ref() {
+            Some(Some(output)) => self.push_terminal_output(&key, &output.data, true),
+            Some(None) => {
+                self.terminal_output.lock().unwrap().remove(&key);
+            }
+            None => {}
+        }
+        let mut exits = self.terminal_exit.lock().unwrap();
+        match update.exit_status.as_opt_ref() {
+            Some(Some(exit)) => {
+                let meta = TerminalExitMeta {
+                    exit_code: exit.exit_code,
+                    signal: exit.signal.clone(),
+                };
+                exits.insert(key, meta);
+            }
+            Some(None) => {
+                exits.remove(&key);
+            }
+            None => {}
+        }
+    }
+
+    fn push_terminal_output(&self, key: &str, data: &str, replace: bool) {
+        let Ok(bytes) = BASE64_STANDARD.decode(data) else {
+            return;
+        };
+        let mut outputs = self.terminal_output.lock().unwrap();
+        let buffer = outputs.entry(key.to_owned()).or_default();
+        if replace {
+            buffer.clear();
+        }
+        buffer.push_str(&String::from_utf8_lossy(&bytes));
+        trim_terminal_buffer(buffer);
+    }
+}
+
 #[derive(Default)]
-pub(super) struct Turns {
-    // v2 acknowledges insertion before the turn ends. Only idle ends a turn.
-    pending: Mutex<HashMap<String, PendingTurn>>,
+pub(super) struct Updates {
     replaying: Option<String>,
     prompts: codex_prompts::Prompts,
     // Updates that arrived before the session was registered. Without its
@@ -174,55 +325,7 @@ pub(super) struct Turns {
     registered: tokio::sync::watch::Sender<bool>,
 }
 
-struct PendingTurn {
-    message: String,
-    /// False for turns Codex starts on its own, such as goal continuations.
-    prompted: bool,
-    finished: tokio::sync::watch::Sender<()>,
-}
-
-impl PendingTurn {
-    fn new(message: String, prompted: bool) -> Self {
-        Self {
-            message,
-            prompted,
-            finished: tokio::sync::watch::Sender::new(()),
-        }
-    }
-}
-
-impl Turns {
-    fn prompted(&self, id: &str) -> Option<bool> {
-        let pending = self.pending.lock().unwrap();
-        pending.get(id).map(|turn| turn.prompted)
-    }
-
-    fn begin_unprompted(&self, client: &NativeAcpClient, id: &str) {
-        if self.prompted(id).is_some() || !client.is_root_session(id) {
-            return;
-        }
-        let turn = PendingTurn::new(client.begin_message(id), false);
-        self.pending.lock().unwrap().insert(id.to_owned(), turn);
-        client.begin_session_turn(id, None);
-    }
-
-    /// Returns the new turn's message, or None while another prompt is running.
-    pub(super) fn begin_prompted(&self, client: &NativeAcpClient, id: &str) -> Option<String> {
-        match self.prompted(id) {
-            Some(true) => return None,
-            // Codex now reports a single idle, after the prompt completes.
-            Some(false) => client.end_text_streams_before_activity(id),
-            None => {}
-        }
-        let message = client.begin_message(id);
-        let turn = PendingTurn::new(message.clone(), true);
-        let replaced = self.pending.lock().unwrap().insert(id.to_owned(), turn);
-        if let Some(turn) = replaced {
-            let _ = turn.finished.send(());
-        }
-        Some(message)
-    }
-
+impl Updates {
     pub(super) async fn session_registered(&self, client: &NativeAcpClient) {
         // Keep the lock while replaying so newer updates stay behind older ones.
         let mut held = self.held.lock().await;
@@ -231,84 +334,6 @@ impl Turns {
             let _ = self.apply(client, notification).await;
         }
         self.registered.send_replace(true);
-    }
-
-    fn finish(
-        &self,
-        client: &NativeAcpClient,
-        id: &str,
-        expected: Option<&str>,
-        error: Option<String>,
-    ) {
-        let turn = {
-            let mut pending = self.pending.lock().unwrap();
-            // A late rejection of an earlier request cannot end its successor.
-            if expected
-                .is_some_and(|message| pending.get(id).is_none_or(|turn| turn.message != message))
-            {
-                return;
-            }
-            pending.remove(id)
-        };
-        let Some(turn) = turn else { return };
-        if let Ok(mut state) = client.session_state.lock() {
-            if let Some(managed) = state.sessions.get_mut(id) {
-                managed.session.status = if error.is_some() {
-                    AiSessionStatus::Error
-                } else {
-                    AiSessionStatus::Idle
-                };
-            }
-        }
-        if let Some(message) = error {
-            // A successful turn completion removes the queued item and starts
-            // the next one. Close only the current text segment on failure.
-            client.end_text_streams_before_activity(id);
-            client.emit(
-                AI_SESSION_ERROR_EVENT,
-                AiSessionErrorPayload {
-                    session_id: Some(id.to_owned()),
-                    message,
-                },
-            );
-        } else {
-            client.end_thinking(id);
-            client.end_user_message(id);
-            client.complete_assistant_turn(id, &turn.message);
-        }
-        let _ = turn.finished.send(());
-    }
-
-    fn cancel(&self, cx: &Connection, id: String, response: mpsc::Sender<Result<(), String>>) {
-        let finished = self
-            .pending
-            .lock()
-            .unwrap()
-            .get(&id)
-            .map(|turn| turn.finished.subscribe());
-        let result = cx
-            .send_notification(wire::CancelSessionNotification::new(id))
-            .map_err(|error| error.to_string());
-        match (result, finished) {
-            (Ok(()), Some(mut finished)) => {
-                // Keep servicing commands and permission requests until idle.
-                tokio::spawn(async move {
-                    let result =
-                        match tokio::time::timeout(Duration::from_secs(15), finished.changed())
-                            .await
-                        {
-                            Ok(Ok(())) => Ok(()),
-                            Ok(Err(_)) => Err("Codex disconnected during cancellation.".into()),
-                            Err(_) => Err("Timed out waiting for Codex to stop.".into()),
-                        };
-                    let _ = response.send(result);
-                });
-            }
-            // Children have no local prompt. Their own state controls the UI.
-            (result, _) => {
-                let _ = response.send(result);
-            }
-        }
     }
 
     pub(super) async fn notify(
@@ -329,153 +354,139 @@ impl Turns {
         client: &NativeAcpClient,
         notification: wire::UpdateSessionNotification,
     ) -> AcpResult<()> {
-        let mut payload = json!(notification);
+        use wire::SessionUpdate;
         let id = notification.session_id.0.to_string();
-        let update = &mut payload["update"];
-        if update["sessionUpdate"] == "replay_complete" {
+        let replaying = &client.suppress_replayed_session_events;
+        if matches!(notification.update, SessionUpdate::ReplayComplete(_)) {
             if self.replaying.as_deref() == Some(&id) {
-                client
-                    .suppress_replayed_session_events
-                    .store(false, Ordering::Relaxed);
+                replaying.store(false, Ordering::Relaxed);
             }
             return Ok(());
         }
-        if client
-            .suppress_replayed_session_events
-            .load(Ordering::Relaxed)
-        {
+        if replaying.load(Ordering::Relaxed) {
             return Ok(());
         }
-        match update["sessionUpdate"].as_str() {
-            Some("subagent_update") => {
-                let parent = client.resolve_app_session_id(&id, None);
-                let background = update["state"]["background"].as_array().map(Vec::len);
-                client.child_update(&parent, decode(update.take())?, background);
+        // What remains after this match is projected like any v1 update.
+        let update = match notification.update {
+            SessionUpdate::SubagentUpdate(update) => {
+                client.child_update(&client.resolve_app_session_id(&id, None), update);
                 return Ok(());
             }
-            Some("state_update") => {
-                let parent =
-                    client.session_state.lock().ok().and_then(|state| {
-                        state.sessions.get(&id)?.session.parent_session_id.clone()
-                    });
-                if let Some(parent) = parent {
-                    let background = update["background"].as_array().map(Vec::len);
-                    client.child_update(
-                        &parent,
-                        decode(json!({"sessionId":id, "state":update}))?,
-                        background,
-                    );
-                    return Ok(());
-                }
-                match update["state"].as_str() {
-                    Some("running" | "requires_action") => self.begin_unprompted(client, &id),
-                    // Snapshots, sent when background work changes, have no stop
-                    // reason. They can precede the turn of a prompt just sent.
-                    Some("idle")
-                        if update["stopReason"].is_null() && self.prompted(&id) == Some(true) => {}
-                    Some("idle") => {
-                        let error =
-                            (update["stopReason"] == "error").then(|| turn_failure_message(update));
-                        self.finish(client, &id, None, error);
-                    }
-                    // Codex lost track of a turn that no prompt will complete.
-                    Some("unknown") if self.prompted(&id) == Some(false) => {
-                        self.finish(client, &id, None, None);
-                    }
-                    _ => {}
+            SessionUpdate::StateUpdate(state) => {
+                if client.is_child_session(&id) {
+                    client.child_state(&id, &state);
+                } else if client.is_root_session(&id) {
+                    client.report_chat(&id, report(&state));
                 }
                 return Ok(());
             }
-            Some("terminal_update" | "terminal_output_chunk") => {
-                // Codex uses the tool call id as its terminal id. Retain the
-                // existing activity summary without exposing terminal controls.
-                let Some(terminal) = update["terminalId"].as_str() else {
+            SessionUpdate::TerminalUpdate(update) => {
+                client.terminal_update(&id, update);
+                return Ok(());
+            }
+            SessionUpdate::TerminalOutputChunk(chunk) => {
+                let key = call_state_key(&id, &chunk.terminal_id.0);
+                client.push_terminal_output(&key, &chunk.data, false);
+                return Ok(());
+            }
+            SessionUpdate::Notice(notice) => {
+                if client.is_root_session(&id) && !client.has_turn(&id) {
+                    client.chat_notice(&id, notice);
                     return Ok(());
+                }
+                let text = match notice.description {
+                    Some(description) => format!("{}\n{description}", notice.title),
+                    None => notice.title,
                 };
-                let key = call_state_key(&id, terminal);
-                let snapshot = update.get("output");
-                let encoded = snapshot.map_or(&update["data"], |o| &o["data"]);
-                if let Some(bytes) = encoded
-                    .as_str()
-                    .and_then(|data| BASE64_STANDARD.decode(data).ok())
-                {
-                    let mut outputs = client.terminal_output.lock().unwrap();
-                    let buffer = outputs.entry(key.clone()).or_default();
-                    if snapshot.is_some() {
-                        buffer.clear();
-                    }
-                    buffer.push_str(&String::from_utf8_lossy(&bytes));
-                    trim_terminal_buffer(buffer);
-                } else if snapshot.is_some_and(Value::is_null) {
-                    client.terminal_output.lock().unwrap().remove(&key);
-                }
-                if let Some(exit) = update.get("exitStatus") {
-                    let mut exits = client.terminal_exit.lock().unwrap();
-                    if exit.is_null() {
-                        exits.remove(&key);
-                    } else {
-                        exits.insert(
-                            key,
-                            TerminalExitMeta {
-                                exit_code: exit["exitCode"].as_i64(),
-                                signal: exit["signal"].as_str().map(str::to_string),
-                            },
-                        );
-                    }
-                }
-                return Ok(());
+                json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}})
             }
-            Some("notice") => {
-                let title = update["title"].as_str().unwrap_or("Codex");
-                let description = update["description"].as_str();
-                if client.is_root_session(&id) && self.prompted(&id).is_none() {
-                    // Codex also warns while a chat opens. Without a turn to
-                    // complete it, a message would leave the chat streaming.
-                    let payload = AiStatusEventPayload {
-                        session_id: id.clone(),
-                        event_id: client.next_message_id(&id, "notice"),
-                        kind: "notice".to_string(),
-                        status: "completed".to_string(),
-                        title: title.to_string(),
-                        started_at_ms: None,
-                        detail: description.map(ToString::to_string),
-                        emphasis: update["severity"].as_str().unwrap_or("info").to_string(),
-                        tool_action: None,
-                    };
-                    client.emit(AI_STATUS_EVENT, payload);
-                    return Ok(());
-                }
-                let text = description.map_or_else(
-                    || title.to_string(),
-                    |description| format!("{title}\n{description}"),
-                );
-                *update = json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}});
+            SessionUpdate::ConfigOptionUpdate(update) => {
+                json!({"sessionUpdate":"config_option_update",
+                    "configOptions":config_options(json!(update.config_options))
+                        .inspect_err(|_| log_unhandled("update", "config_option_update"))?})
             }
-            Some("config_option_update") => {
-                let options = config_options(update["configOptions"].take())?;
-                update["configOptions"] = json!(options);
+            SessionUpdate::PlanUpdate(wire::PlanUpdate {
+                plan: wire::PlanUpdateContent::Items(plan),
+                ..
+            }) => json!({"sessionUpdate":"plan","entries":plan.entries}),
+            update @ SessionUpdate::ToolCallUpdate(_) => {
+                let mut update = json!(update);
+                normalize_tool(&mut update);
+                update
             }
-            Some("plan_update") if update["plan"]["entries"].is_array() => {
-                *update = json!({"sessionUpdate":"plan","entries":update["plan"]["entries"]});
-            }
-            Some("tool_call_update") => normalize_tool(update),
-            Some("available_commands_update") => {
+            update @ SessionUpdate::AvailableCommandsUpdate(_) => {
+                let mut update = json!(update);
                 if !client.is_child_session(&id) {
                     self.prompts.merge(&mut update["availableCommands"]);
                 }
+                update
             }
-            Some(
-                "agent_message_chunk"
-                | "agent_thought_chunk"
-                | "user_message_chunk"
-                | "session_info_update"
-                | "usage_update"
-                | "session_message"
-                | "session_message_chunk",
-            ) => {}
-            _ => return Ok(()),
+            update @ (SessionUpdate::AgentMessageChunk(_)
+            | SessionUpdate::AgentThoughtChunk(_)
+            | SessionUpdate::UserMessageChunk(_)
+            | SessionUpdate::SessionInfoUpdate(_)
+            | SessionUpdate::UsageUpdate(_)
+            | SessionUpdate::SessionMessage(_)
+            | SessionUpdate::SessionMessageChunk(_)) => json!(update),
+            // An emptied plan was already sent as one without entries, and the
+            // app does not rewind sessions to a cursor.
+            SessionUpdate::PlanRemoved(_) | SessionUpdate::CursorUpdate(_) => return Ok(()),
+            update => {
+                let update = json!(update);
+                // Codex opens every streamed message with an empty one.
+                let opens_message = matches!(
+                    update["sessionUpdate"].as_str(),
+                    Some("agent_message" | "agent_thought" | "user_message")
+                ) && update["content"].as_array().is_none_or(Vec::is_empty);
+                if !opens_message {
+                    log_unhandled("update", &wire_name(&update, "sessionUpdate"));
+                }
+                return Ok(());
+            }
+        };
+        let kind = wire_name(&update, "sessionUpdate");
+        let notification = json!({"sessionId":id, "update":update, "_meta":notification.meta});
+        match decode(notification) {
+            Ok(notification) => client.session_notification(notification).await,
+            Err(error) => {
+                log_unhandled("update", &kind);
+                Err(error)
+            }
         }
-        client.session_notification(decode(payload)?).await
+    }
+}
+
+fn cancel(
+    client: &NativeAcpClient,
+    cx: &Connection,
+    id: String,
+    response: mpsc::Sender<Result<(), String>>,
+) {
+    // Subagents run turns the app did not start. Their own state controls the UI.
+    let finished = if client.is_child_session(&id) {
+        None
+    } else {
+        client.turn_finished(&id)
+    };
+    let result = cx
+        .send_notification(wire::CancelSessionNotification::new(id))
+        .map_err(|error| error.to_string());
+    match (result, finished) {
+        (Ok(()), Some(mut finished)) => {
+            // Keep servicing commands and permission requests until idle.
+            tokio::spawn(async move {
+                let wait = tokio::time::timeout(Duration::from_secs(15), finished.changed());
+                let result = match wait.await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(_)) => Err("Codex disconnected during cancellation.".into()),
+                    Err(_) => Err("Timed out waiting for Codex to stop.".into()),
+                };
+                let _ = response.send(result);
+            });
+        }
+        (result, _) => {
+            let _ = response.send(result);
+        }
     }
 }
 
@@ -503,7 +514,7 @@ pub(super) async fn run(
     active: Arc<Mutex<Option<String>>>,
     mut child: tokio::process::Child,
 ) -> AcpResult<()> {
-    let turns = Arc::new(Turns {
+    let updates = Arc::new(Updates {
         prompts: codex_prompts::Prompts::new(&spec.env),
         replaying: match &mode {
             AcpSessionStartMode::Load { session_id, .. } => Some(session_id.clone()),
@@ -519,10 +530,10 @@ pub(super) async fn run(
             .on_receive_request(
                 {
                     let c = client.clone();
-                    let turns = turns.clone();
+                    let updates = updates.clone();
                     async move |req: wire::RequestPermissionRequest, responder, cx: Connection| {
                         let c = c.clone();
-                        let mut registered = turns.registered.subscribe();
+                        let mut registered = updates.registered.subscribe();
                         cx.spawn(async move {
                             // The UI ignores requests from sessions it does not know.
                             let _ = registered.wait_for(|registered| *registered).await;
@@ -572,9 +583,9 @@ pub(super) async fn run(
             .on_receive_notification(
                 {
                     let c = client.clone();
-                    let turns = turns.clone();
+                    let updates = updates.clone();
                     async move |n: wire::UpdateSessionNotification, _cx: Connection| {
-                        turns.notify(&c, n).await
+                        updates.notify(&c, n).await
                     }
                 },
                 agent_client_protocol::on_receive_notification!(),
@@ -675,7 +686,7 @@ pub(super) async fn run(
         );
         let _ = created.send(Ok(session));
         let mut catalog = json!(available);
-        turns.prompts.merge(&mut catalog);
+        updates.prompts.merge(&mut catalog);
         if let Ok(update) = decode(json!({"availableCommands":catalog})) {
             client.emit(
                 AI_AVAILABLE_COMMANDS_UPDATED_EVENT,
@@ -693,26 +704,25 @@ pub(super) async fn run(
                     mut prompt,
                     response_tx,
                 }) => {
-                    if let Err(error) = turns.prompts.expand(&mut prompt) {
+                    if let Err(error) = updates.prompts.expand(&mut prompt) {
                         let _ = response_tx.send(Err(error));
                         continue;
                     }
                     let blocks = decode(json!(prompt))?;
-                    let Some(message) = turns.begin_prompted(&client, &session_id) else {
+                    let Some(message) = client.begin_prompted_turn(&session_id) else {
                         let _ = response_tx.send(Err("A Codex turn is already active".into()));
                         continue;
                     };
                     // Publish before acknowledging the command so cancel cannot overtake it.
                     let request =
                         cx.send_request(wire::PromptRequest::new(session_id.clone(), blocks));
-                    let turns = turns.clone();
                     let c = client.clone();
                     tokio::spawn(async move {
                         if let Err(error) = request.block_task().await {
                             // Stopping before Codex records the prompt is not a failure.
                             let cancelled = error.code == ErrorCode::REQUEST_CANCELLED;
                             let failure = (!cancelled).then(|| error.to_string());
-                            turns.finish(&c, &session_id, Some(&message), failure);
+                            c.reject_prompt(&session_id, &message, failure);
                         }
                     });
                     let _ = response_tx.send(Ok(()));
@@ -745,7 +755,7 @@ pub(super) async fn run(
                     session_id,
                     response_tx,
                 }) => {
-                    turns.cancel(&cx, session_id, response_tx);
+                    cancel(&client, &cx, session_id, response_tx);
                 }
                 Some(AcpCommand::RespondPermission {
                     request_id,
@@ -758,7 +768,7 @@ pub(super) async fn run(
                         option_id,
                     ));
                 }
-                Some(AcpCommand::Registered) => turns.session_registered(&client).await,
+                Some(AcpCommand::Registered) => updates.session_registered(&client).await,
                 Some(AcpCommand::Shutdown { response_tx }) => {
                     let _ = response_tx.send(shutdown_acp_child(&mut child).await);
                     return Ok(());
