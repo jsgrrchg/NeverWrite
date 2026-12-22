@@ -83,6 +83,7 @@ interface AIChatComposerProps {
     runtimeName: string;
     runtimeId?: string;
     disabled?: boolean;
+    canStopWhileDisabled?: boolean;
     requireCmdEnterToSend?: boolean;
     composerFontSize?: number;
     composerFontFamily?: EditorFontFamily;
@@ -963,6 +964,7 @@ export function AIChatComposer({
     runtimeName,
     runtimeId,
     disabled = false,
+    canStopWhileDisabled = false,
     requireCmdEnterToSend = false,
     composerFontSize = 14,
     composerFontFamily = "system",
@@ -1127,7 +1129,7 @@ export function AIChatComposer({
         syncComposerDom(composer, parts, pillMetrics, pillMetricsSignature);
     }, [parts, partsDomSignature, pillMetrics, pillMetricsSignature]);
 
-    const isStreaming = status === "streaming";
+    const isStreaming = status === "streaming" || canStopWhileDisabled;
     const isStopTransitionActive = isStopping || hasPendingSubmitAfterStop;
     const isEmpty = serializedValue.length === 0;
     const canSubmit =
@@ -1152,10 +1154,9 @@ export function AIChatComposer({
                   ? "Waiting for stop"
                   : "Send";
     const canRunPrimaryAction =
-        !disabled &&
-        (primaryAction === "stop" ||
-            ((primaryAction === "send" || primaryAction === "queue") &&
-                canSubmit));
+        primaryAction === "stop"
+            ? !disabled || canStopWhileDisabled
+            : (primaryAction === "send" || primaryAction === "queue") && canSubmit;
     const stopTransitionLabel = hasPendingSubmitAfterStop
         ? "Sending next message after stop..."
         : "Stopping previous run...";
@@ -1430,6 +1431,7 @@ export function AIChatComposer({
     };
 
     useEffect(() => {
+        if (disabled) return;
         const handleDrag = (event: Event) => {
             const customEvent = event as CustomEvent<FileTreeNoteDragDetail>;
             const detail = customEvent.detail;
@@ -1532,10 +1534,11 @@ export function AIChatComposer({
         window.addEventListener(FILE_TREE_NOTE_DRAG_EVENT, handleDrag);
         return () =>
             window.removeEventListener(FILE_TREE_NOTE_DRAG_EVENT, handleDrag);
-    }, [focusComposerAtEnd, sessionId]);
+    }, [disabled, focusComposerAtEnd, sessionId]);
 
     // Native Finder/Explorer file drop
     useEffect(() => {
+        if (disabled) return;
         let mounted = true;
         let unlisten: (() => void) | null = null;
 
@@ -1660,7 +1663,7 @@ export function AIChatComposer({
             unlisten = null;
             void cleanup?.();
         };
-    }, [focusComposerAtEnd]);
+    }, [disabled, focusComposerAtEnd]);
 
     const onResizeDown = (e: React.PointerEvent<HTMLDivElement>) => {
         e.preventDefault();
@@ -1875,6 +1878,7 @@ export function AIChatComposer({
                     <div
                         ref={bindComposerRef}
                         contentEditable={!disabled}
+                        aria-readonly={disabled}
                         suppressContentEditableWarning
                         role="textbox"
                         aria-label={AI_MESSAGE_LABEL}
@@ -1883,6 +1887,7 @@ export function AIChatComposer({
                         spellCheck={false}
                     onContextMenu={(event) => {
                         event.preventDefault();
+                        if (disabled) return;
                         const composer = composerRef.current;
                         const selection = window.getSelection();
                         const hasSelection =

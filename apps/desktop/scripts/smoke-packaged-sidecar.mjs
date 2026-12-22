@@ -5,12 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { removeSmokeTempDirectory } from "./packaged-sidecar-isolation.mjs";
 import { smokeClaudeRuntime } from "./smoke-claude-runtime.mjs";
-
-import {
-    isolateExecutableForSmoke,
-    removeSmokeTempDirectory,
-} from "./packaged-sidecar-isolation.mjs";
 
 const appRoot = fileURLToPath(new URL("..", import.meta.url));
 const executableName =
@@ -117,52 +113,19 @@ function assertExecutableMode(stats, executablePath, description) {
     }
 }
 
-async function findCodeModeHostPath(sidecarPath) {
-    const hostName =
-        process.platform === "win32"
-            ? "codex-code-mode-host.exe"
-            : "codex-code-mode-host";
-    const hostPath = path.join(path.dirname(sidecarPath), "binaries", hostName);
-
-    let stats;
-    try {
-        stats = await fs.stat(hostPath);
-    } catch (error) {
-        if (error?.code === "ENOENT") {
-            throw new Error(`Packaged Codex code-mode host is missing: ${hostPath}`);
-        }
-        throw new Error(
-            `Could not inspect packaged Codex code-mode host: ${hostPath}`,
-            { cause: error },
-        );
-    }
-    if (!stats.isFile()) {
-        throw new Error(`Packaged Codex code-mode host is not a file: ${hostPath}`);
-    }
-    assertExecutableMode(stats, hostPath, "Codex code-mode host");
-    return hostPath;
-}
-
-async function findCodexAcpPath(sidecarPath) {
-    const acpName = process.platform === "win32" ? "codex-acp.exe" : "codex-acp";
-    const acpPath = path.join(path.dirname(sidecarPath), "binaries", acpName);
-
-    let stats;
-    try {
-        stats = await fs.stat(acpPath);
-    } catch (error) {
-        if (error?.code === "ENOENT") {
-            throw new Error(`Packaged Codex ACP runtime is missing: ${acpPath}`);
-        }
-        throw new Error(`Could not inspect packaged Codex ACP runtime: ${acpPath}`, {
-            cause: error,
-        });
-    }
-    if (!stats.isFile()) {
-        throw new Error(`Packaged Codex ACP runtime is not a file: ${acpPath}`);
-    }
-    assertExecutableMode(stats, acpPath, "Codex ACP runtime");
-    return acpPath;
+function codexPaths(sidecarPath) {
+    const embedded = path.join(path.dirname(sidecarPath), "embedded");
+    const root = path.join(embedded, "codex-acp");
+    const arch = process.arch === "arm64" ? "aarch64" : "x86_64";
+    const suffix = process.platform === "win32" ? "pc-windows-msvc"
+        : process.platform === "darwin" ? "apple-darwin" : "unknown-linux-musl";
+    const exe = process.platform === "win32" ? ".exe" : "";
+    return {
+        entry: path.join(root, "dist/index.js"),
+        node: path.join(embedded, "node/bin/node" + exe),
+        host: path.join(root,"node_modules/@openai",`codex-${process.platform}-${process.arch}`,"vendor",
+            arch + "-" + suffix,"bin","codex-code-mode-host" + exe),
+    };
 }
 
 function formatSse(events) {
@@ -212,7 +175,14 @@ function collectStringValues(value) {
     return [];
 }
 
-async function startResponsesMock({ marker, expectedToolOutput, allowContinuation = false }) {
+export async function startResponsesMock({
+    marker,
+    expectedToolOutput,
+    allowContinuation = false,
+    expectImage = true,
+    holdRequest,
+    rejectRequest,
+}) {
     const requests = [];
     const server = http.createServer(async (request, response) => {
         try {
@@ -231,7 +201,30 @@ async function startResponsesMock({ marker, expectedToolOutput, allowContinuatio
             }
 
             const body = JSON.parse(await readRequestBody(request));
+            if (body.text?.format?.schema?.properties?.title) {
+                response.writeHead(200, { "content-type": "text/event-stream" });
+                response.end(formatSse([responseCreated("title"), {
+                    type: "response.output_item.done", item: {type:"message",role:"assistant",id:"title-1",
+                        content:[{type:"output_text",text:JSON.stringify({title:"Codex ACP smoke"})}]},
+                }, responseCompleted("title")]));
+                return;
+            }
             requests.push(body);
+            if (rejectRequest?.(body)) {
+                response.writeHead(400, { "content-type": "application/json" });
+                response.end(JSON.stringify({
+                    error: {
+                        message: "Rejected test turn",
+                        type: "invalid_request_error",
+                    },
+                }));
+                return;
+            }
+            if (holdRequest?.(body)) {
+                response.writeHead(200, { "content-type": "text/event-stream" });
+                response.write(formatSse([responseCreated("neverwrite-pending")]));
+                return;
+            }
             let events;
             if (requests.length === 1) {
                 if (
@@ -246,7 +239,7 @@ async function startResponsesMock({ marker, expectedToolOutput, allowContinuatio
                     item.content?.some((content) =>
                         content.type === "input_image" &&
                         /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(content.image_url)));
-                if (!hasInlineImage) {
+                if (expectImage && !hasInlineImage) {
                     throw new Error("ACP image did not reach Responses through the inline image store");
                 }
                 events = [
@@ -346,8 +339,8 @@ async function startResponsesMock({ marker, expectedToolOutput, allowContinuatio
 }
 
 export class AcpClient {
-    constructor(executablePath, env) {
-        this.child = spawn(executablePath, [], {
+    constructor(executablePath, env, node = process.execPath) {
+        this.child = spawn(executablePath.endsWith(".js") ? node : executablePath, executablePath.endsWith(".js") ? [executablePath] : [], {
             stdio: ["pipe", "pipe", "pipe"],
             env,
         });
@@ -508,6 +501,11 @@ async function assertStandaloneHostProcess(parentPid, hostPath) {
     let observed = [];
     for (let attempt = 0; attempt < 20; attempt += 1) {
         observed = await directChildProcesses(parentPid);
+        let level = observed;
+        for (let depth = 0; depth < 3 && level.length; depth++) {
+            level = (await Promise.all(level.map(({pid}) => directChildProcesses(pid)))).flat();
+            observed.push(...level);
+        }
         const found = observed.some((processInfo) => {
             const command =
                 process.platform === "win32"
@@ -534,6 +532,7 @@ export async function runCodeModeTurn({
     marker,
     expectedToolOutput,
     requireStandaloneHost,
+    node,
     afterTurn,
 }) {
     const codexHome = await fs.mkdtemp(
@@ -549,13 +548,13 @@ export async function runCodeModeTurn({
         mock = await startResponsesMock({ marker, expectedToolOutput, allowContinuation: Boolean(afterTurn) });
         await fs.writeFile(
             path.join(codexHome, "config.toml"),
-            `model = "test-gpt-5.1-codex"\nmodel_provider = "neverwrite-packaging-smoke"\nsuppress_unstable_features_warning = true\n\n[features.code_mode]\nenabled = true\n\n[features.code_mode_host]\nenabled = true\ndisable_in_process_fallback = true\n\n[model_providers.neverwrite-packaging-smoke]\nname = "NeverWrite packaging smoke"\nbase_url = "${mock.baseUrl}"\nenv_key = "NEVERWRITE_PACKAGING_SMOKE_API_KEY"\nwire_api = "responses"\n`,
+            `model = "test-gpt-5.1-codex"\nmodel_provider = "neverwrite-packaging-smoke"\nsuppress_unstable_features_warning = true\n\n[features]\nplugins = false\n\n[features.code_mode]\nenabled = true\n\n[features.code_mode_host]\nenabled = true\ndisable_in_process_fallback = true\n\n[model_providers.neverwrite-packaging-smoke]\nname = "NeverWrite packaging smoke"\nbase_url = "${mock.baseUrl}"\nenv_key = "NEVERWRITE_PACKAGING_SMOKE_API_KEY"\nwire_api = "responses"\n`,
         );
         client = new AcpClient(acpPath, {
             ...process.env,
-            CODEX_HOME: codexHome,
+            CODEX_HOME: codexHome, CODEX_PATH: "", OPENAI_API_KEY: "", CODEX_API_KEY: "",
             NEVERWRITE_PACKAGING_SMOKE_API_KEY: "neverwrite-packaging-smoke",
-        });
+        }, node);
 
         const initialized = await client.request("initialize", {
             protocolVersion: 1,
@@ -563,7 +562,7 @@ export async function runCodeModeTurn({
             clientInfo: { name: "NeverWrite packaging smoke", version: "0.0.0" },
         });
         if (
-            initialized?.agentInfo?.name !== "codex-acp" ||
+            !["codex-acp","@agentclientprotocol/codex-acp"].includes(initialized?.agentInfo?.name) ||
             initialized?.protocolVersion !== 1
         ) {
             throw new Error(
@@ -594,6 +593,7 @@ export async function runCodeModeTurn({
             );
         }
 
+        if (initialized.agentCapabilities?.sessionCapabilities?.title) await client.request("session/set_title", { sessionId, title: "Packaging smoke" });
         const prompt = await client.request("session/prompt", {
             sessionId,
             prompt: [
@@ -630,52 +630,21 @@ export async function runCodeModeTurn({
     } finally {
         await client?.close();
         await mock?.close();
-        await Promise.all([
-            fs.rm(codexHome, { recursive: true, force: true }),
-            fs.rm(workspace, { recursive: true, force: true }),
-        ]);
+        // Codex helpers can outlive the adapter and keep writing for a moment.
+        await Promise.all([codexHome, workspace].map((directory) => removeSmokeTempDirectory(directory)));
     }
 }
 
-async function smokeCodexAcpCodeMode(acpPath, hostPath) {
+async function smokeCodexAcpCodeMode(acpPath, hostPath, node) {
     const marker = "neverwrite_code_mode_packaged_smoke";
     await runCodeModeTurn({
         acpPath,
+        node,
         hostPath,
         marker,
         expectedToolOutput: (output) => output.includes(marker),
         requireStandaloneHost: true,
     });
-}
-
-export async function smokeMissingCodeModeHostFailsClosed(acpPath, packagedHostPath) {
-    const isolatedRuntimeDir = await fs.mkdtemp(
-        path.join(os.tmpdir(), "neverwrite-missing-code-mode-host-"),
-    );
-    const isolatedAcpPath = path.join(
-        isolatedRuntimeDir,
-        path.basename(acpPath),
-    );
-    const missingHostPath = path.join(
-        isolatedRuntimeDir,
-        path.basename(packagedHostPath),
-    );
-    const marker = "neverwrite_missing_code_mode_host_smoke";
-    try {
-        await isolateExecutableForSmoke(acpPath, isolatedAcpPath);
-        await runCodeModeTurn({
-            acpPath: isolatedAcpPath,
-            hostPath: missingHostPath,
-            marker,
-            expectedToolOutput: (output) =>
-                output.includes(missingHostPath) &&
-                (output.includes("host executable was not found") ||
-                    output.includes("failed to spawn code-mode host")),
-            requireStandaloneHost: false,
-        });
-    } finally {
-        await removeSmokeTempDirectory(isolatedRuntimeDir);
-    }
 }
 
 async function smokePing(sidecarPath) {
@@ -767,10 +736,8 @@ async function main() {
     }
 
     assertExecutableMode(stats, sidecarPath, "sidecar");
-    const codexAcpPath = await findCodexAcpPath(sidecarPath);
-    const codeModeHostPath = await findCodeModeHostPath(sidecarPath);
-    await smokeCodexAcpCodeMode(codexAcpPath, codeModeHostPath);
-    await smokeMissingCodeModeHostFailsClosed(codexAcpPath, codeModeHostPath);
+    const {entry: codexAcpPath, node, host: codeModeHostPath} = codexPaths(sidecarPath);
+    await smokeCodexAcpCodeMode(codexAcpPath, codeModeHostPath, node);
     await smokePing(sidecarPath);
     await smokeClaudeRuntime({
         runtimeRoot: path.join(path.dirname(sidecarPath), "embedded", "claude-agent-acp"),
@@ -782,7 +749,6 @@ async function main() {
     console.log(`Packaged Codex ACP completed a code-mode turn: ${codexAcpPath}`);
     console.log("Packaged Codex ACP preserved the inline image in its Responses request.");
     console.log(`Packaged Codex code-mode host executed JavaScript: ${codeModeHostPath}`);
-    console.log("Packaged Codex ACP failed closed with a missing code-mode host.");
     console.log(`Packaged native backend sidecar responded to ping: ${sidecarPath}`);
 }
 

@@ -158,8 +158,7 @@ test("stage-electron-release-assets keeps Windows metadata target-specific", () 
                 "win-unpacked",
                 "resources",
                 "native-backend",
-                "binaries",
-                "codex-acp.exe",
+                "embedded", "codex-acp", "dist", "index.js",
             ),
             "codex",
         );
@@ -257,8 +256,7 @@ test("stage-electron-release-assets stages Linux AppImage feeds", () => {
                 "linux-unpacked",
                 "resources",
                 "native-backend",
-                "binaries",
-                "codex-acp",
+                "embedded", "codex-acp", "dist", "index.js",
             ),
             "codex",
         );

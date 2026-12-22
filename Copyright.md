@@ -208,7 +208,7 @@ The Fliege Mono license text is included at
 
 | Crate                      | License               |
 | -------------------------- | --------------------- |
-| agent-client-protocol, codex-extension-items | Apache-2.0            |
+| agent-client-protocol | Apache-2.0            |
 | agent-client-protocol-legacy, agent-client-protocol-schema | Apache-2.0 |
 | base64, keyring, libc, tempfile, windows-sys | MIT OR Apache-2.0 |
 | cap-std | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
@@ -300,35 +300,12 @@ The bundled dictionary metadata lives in
 
 | Package                          | License     | Source                                  |
 | -------------------------------- | ----------- | --------------------------------------- |
-| codex-acp 0.16.0                 | Apache-2.0  | github.com/zed-industries/codex-acp     |
-| OpenAI Codex runtime rust-v0.153.4 | Apache-2.0 | github.com/openai/codex                 |
+| @agentclientprotocol/codex-acp 2.16.1                 | Apache-2.0  | github.com/agentclientprotocol/codex-acp     |
+| @openai/codex 0.178.0 | Apache-2.0 | github.com/openai/codex                 |
 | @agentclientprotocol/claude-agent-acp 0.119.0 | Apache-2.0 | github.com/agentclientprotocol/claude-agent-acp |
 | @anthropic-ai/claude-agent-sdk   | Anthropic SDK terms | Anthropic                       |
 | @agentclientprotocol/sdk         | Apache-2.0  | Agent Client Protocol                   |
 | pi-acp 0.0.33                    | MIT         | github.com/svkozak/pi-acp               |
-
----
-
-## Modified Third-Party Code
-
-The following embedded packages have been modified by NeverWrite contributors.
-As required by the Apache-2.0 license, modifications are documented below.
-
-### `vendor/codex-acp` — Zed Industries (Apache-2.0)
-
-Original source: https://github.com/zed-industries/codex-acp (version 0.16.0).
-
-Zed Industries has deprecated Codex ACP. NeverWrite maintains this vendored adapter internally to preserve its Codex integration and compatibility with the application's review and session workflows.
-
-The adapter is built against the OpenAI Codex Rust workspace pinned to `rust-v0.153.4`; its packages are declared as Git dependencies in `vendor/codex-acp/Cargo.toml`.
-
-| File                  | Nature of changes                                              |
-| --------------------- | -------------------------------------------------------------- |
-| `src/thread.rs`       | Extended to support AI review flow, multi-vault sessions, and custom diff streaming |
-| `src/codex_agent.rs`  | Adapted for Agent Client Protocol 0.14 compatibility and session configuration |
-| `src/prompt_args.rs`, `src/subagents.rs` | Added custom-prompt parsing and NeverWrite child-session lifecycle projection |
-| `src/lib.rs`, `src/main.rs` | Adjusted crate wiring and compile limits for the promoted runtime graph |
-| `vendor/codex-utils-pty/` | Maintains the standalone PTY snapshot on the upstream 0.153.4 source, including Unix process-group and Windows ConPTY lifecycle hardening |
 
 ---
 

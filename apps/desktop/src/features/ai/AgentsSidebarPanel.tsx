@@ -76,7 +76,9 @@ import { AgentsSidebarSection } from "./components/AgentsSidebarSection";
 const AGENTS_SIDEBAR_COLLAPSED_PARENTS_KEY =
     "neverwrite.ai.agentsSidebar.collapsedParents";
 
-type ActivitySession = Pick<AIChatSession, "status">;
+type ActivitySession = Pick<AIChatSession,
+    "status" | "subagentState" | "subagentBackgroundCount" | "runtimeState" | "closedAt"
+>;
 
 type AgentDragPreview = {
     x: number;
@@ -88,6 +90,15 @@ type AgentDragPreview = {
 function deriveActivityIndicator(
     session: ActivitySession,
 ): AgentsSidebarActivityIndicator {
+    if (session.runtimeState === "live" && !session.closedAt && session.status !== "error") {
+        if (session.subagentState === "requires_action") {
+            return { tone: "working", title: "Waiting for your response" };
+        }
+        if (session.subagentBackgroundCount && session.subagentState === "idle") {
+            return { tone: "working", title: "Working in the background" };
+        }
+        if (session.subagentState === "unknown") return null;
+    }
     switch (session.status) {
         case "streaming":
         case "waiting_permission":
@@ -594,7 +605,7 @@ export function AgentsSidebarPanel() {
                 {showChildren
                     ? group.visibleChildren.map((child) =>
                           renderItem(child, {
-                              depth: 1,
+                              depth: group.ancestry.get(child.sessionId)?.depth ?? 1,
                               canPin: false,
                               canRename: false,
                           }),

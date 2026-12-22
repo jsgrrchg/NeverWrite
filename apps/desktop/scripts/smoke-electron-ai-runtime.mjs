@@ -15,7 +15,7 @@ const defaultSidecar = path.join(workspaceRoot, "target", "debug", sidecarName);
 const sidecarPath =
   process.env.NEVERWRITE_NATIVE_BACKEND_PATH?.trim() || defaultSidecar;
 
-class SidecarClient {
+export class SidecarClient {
   #child;
   #nextId = 1;
   #pending = new Map();
@@ -23,11 +23,12 @@ class SidecarClient {
   #eventWaiters = [];
   #stderr = "";
 
-  constructor(executablePath, appDataDir) {
+  constructor(executablePath, appDataDir, environment = {}) {
     this.#child = spawn(executablePath, [], {
       cwd: desktopRoot,
       env: {
         ...process.env,
+        ...environment,
         NEVERWRITE_APP_DATA_DIR: appDataDir,
         // Headless Linux CI does not provide a desktop keyring service. The
         // smoke test opts into process-memory secrets while production remains
@@ -148,7 +149,7 @@ function isAiEvent(eventName) {
   return (event) => event.eventName === eventName;
 }
 
-function minimalHistory(sessionId) {
+export function minimalHistory(sessionId) {
   return {
     version: 1,
     session_id: sessionId,
@@ -1821,7 +1822,7 @@ async function main() {
   }
 }
 
-main().catch((error) => {
+if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) main().catch((error) => {
   console.error(error);
   process.exit(1);
 });

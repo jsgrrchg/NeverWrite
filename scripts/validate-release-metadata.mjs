@@ -2,7 +2,7 @@ import {
     CHANGELOG_PATH,
     collectElectronBuildIssues,
     collectReleaseIdentityIssues,
-    collectVendoredCodexAcpIssues,
+    collectCodexAcpIssues,
     collectVersionIssues,
     getChangelogEntry,
     normalizeReleaseTag,
@@ -10,7 +10,7 @@ import {
     readDesktopReleaseIdentity,
     readDesktopVersions,
     readFile,
-    readVendoredCodexAcpMetadata,
+    readCodexAcpMetadata,
 } from "./release-metadata-lib.mjs";
 
 function parseArgs(argv) {
@@ -38,12 +38,12 @@ async function main() {
     const versions = readDesktopVersions();
     const releaseIdentity = await readDesktopReleaseIdentity();
     const electronBuilderConfig = await readElectronBuilderConfig();
-    const vendoredCodexAcp = readVendoredCodexAcpMetadata();
+    const codexAcp = readCodexAcpMetadata();
     const issues = [
         ...collectVersionIssues(versions, tagVersion),
         ...collectReleaseIdentityIssues(releaseIdentity),
         ...collectElectronBuildIssues(electronBuilderConfig),
-        ...collectVendoredCodexAcpIssues(vendoredCodexAcp),
+        ...collectCodexAcpIssues(codexAcp),
     ];
     const changelog = readFile(CHANGELOG_PATH);
     const expectedVersion = tagVersion ?? versions.packageJson;

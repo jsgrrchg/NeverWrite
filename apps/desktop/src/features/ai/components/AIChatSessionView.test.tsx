@@ -60,6 +60,8 @@ vi.mock("./AIChatMessageList", () => ({
 vi.mock("./AIChatComposer", () => ({
     AIChatComposer: ({
         disabled,
+        parts,
+        canStopWhileDisabled,
         expanded,
         contextBar,
         footer,
@@ -69,6 +71,8 @@ vi.mock("./AIChatComposer", () => ({
         placeholderText,
     }: {
         disabled?: boolean;
+        parts: unknown[];
+        canStopWhileDisabled?: boolean;
         expanded?: boolean;
         contextBar?: ReactNode;
         footer?: ReactNode;
@@ -83,6 +87,8 @@ vi.mock("./AIChatComposer", () => ({
                 type="button"
                 data-testid="chat-composer"
                 data-disabled={String(Boolean(disabled))}
+                data-parts={parts.length}
+                data-can-stop={String(canStopWhileDisabled)}
                 data-expanded={String(Boolean(expanded))}
                 onClick={onToggleExpanded}
             >
@@ -215,6 +221,40 @@ describe("AIChatSessionView", () => {
         expect(header).toHaveTextContent("Explicit conversation");
         expect(header).toContainElement(screen.getByRole("button", { name: "New chat" }));
         expect(useEditorStore.getState().panes.every(pane => pane.tabs.length === 0)).toBe(true);
+    });
+
+    it("shows a read-only Codex child with scoped cancellation and a link to its parent", () => {
+        const parent = createSession("parent", "Parent task");
+        const child = {
+            ...createSession("worker", "Tests"),
+            parentSessionId: parent.sessionId,
+            subagentState: "running",
+            canCancelSubagent: true,
+        };
+        useChatStore.setState({
+            sessionsById: { parent, worker: child },
+            sessionOrder: ["parent", "worker"],
+            composerPartsBySessionId: { worker: [{ id: "draft", type: "text", text: "Old draft" }] },
+        });
+        renderComponent(<AIChatSessionView sessionId="worker" focused />);
+        const composer = screen.getByTestId("chat-composer");
+        expect(composer).toHaveTextContent("Read only");
+        expect(composer).toHaveAttribute("data-disabled", "true");
+        expect(composer).toHaveAttribute("data-parts", "0");
+        expect(composer).toHaveAttribute("data-can-stop", "true");
+        expect(screen.getByTestId("chat-agent-controls")).toBeInTheDocument();
+        act(() => useChatStore.setState({
+            sessionsById: { parent, worker: { ...child, canCancelSubagent: false } },
+        }));
+        expect(composer).toHaveAttribute("data-can-stop", "false");
+        act(() => useChatStore.setState({
+            sessionsById: { parent, worker: { ...child, subagentState: "idle", subagentBackgroundCount: 1 } },
+        }));
+        expect(composer).toHaveAttribute("data-can-stop", "false");
+        expect(composer).toHaveTextContent("Read only");
+        expect(screen.queryByText(/Idle ·/)).toBeNull();
+        fireEvent.click(screen.getByRole("button", { name: "Open parent chat Parent task" }));
+        expect(useChatTabsStore.getState().view).toMatchObject({ mode: "conversation", sessionId: parent.sessionId });
     });
 
     it("only makes the chat header draggable on macOS without swallowing title renames", () => {

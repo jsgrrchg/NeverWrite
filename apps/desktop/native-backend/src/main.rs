@@ -12,13 +12,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod acp_providers;
 mod ai;
 mod ai_history;
+mod codex_launch;
 mod custom_acp;
+mod deferred;
 mod devtools;
 mod runtime_catalog;
 mod spellcheck;
 
 use ai::NativeAi;
 use ai_history::AiHistoryStorageService;
+use deferred::{Deferred, Lanes, Step};
 use devtools::DevTerminalManager;
 use neverwrite_index::VaultIndex;
 use neverwrite_types::{
@@ -678,7 +681,7 @@ struct VaultRuntimeState {
 struct NativeBackend {
     vaults: HashMap<String, VaultRuntimeState>,
     ai: NativeAi,
-    ai_history: AiHistoryStorageService,
+    ai_history: Arc<Mutex<AiHistoryStorageService>>,
     devtools: DevTerminalManager,
     spellcheck: SpellcheckState,
     event_tx: Sender<RpcOutput>,
@@ -696,7 +699,10 @@ impl NativeBackend {
         Self {
             vaults: HashMap::new(),
             ai: NativeAi::new(event_tx.clone()),
-            ai_history: AiHistoryStorageService::with_events(ai_history_root, event_tx.clone()),
+            ai_history: Arc::new(Mutex::new(AiHistoryStorageService::with_events(
+                ai_history_root,
+                event_tx.clone(),
+            ))),
             devtools: DevTerminalManager::new(event_tx.clone()),
             spellcheck: SpellcheckState::new(),
             event_tx,
@@ -711,6 +717,101 @@ impl NativeBackend {
 }
 
 impl NativeBackend {
+    /// Requests that can wait on an AI runtime. What depends on the order of
+    /// requests, such as which vaults are open, is settled before returning.
+    fn deferred(&self, command: &str, args: &Value) -> Option<Result<Deferred, String>> {
+        let ai = self.ai.clone();
+        let args = args.clone();
+        // Requests for one chat reach its runtime in order. Chats and setup do
+        // not wait for each other.
+        let chat = ["sessionId", "session_id", "runtime_session_id"]
+            .iter()
+            .find_map(|key| args.get(key).or_else(|| args.get("input")?.get(key)))
+            .and_then(Value::as_str)
+            .map(|id| format!("chat:{id}"));
+        let setup = Some("setup".to_string());
+        Some(Ok(match command {
+            "ai_create_session"
+            | "ai_load_runtime_session"
+            | "ai_resume_runtime_session"
+            | "ai_continue_custom_runtime_session"
+            | "ai_fork_runtime_session" => {
+                let start = match self.optional_open_vault_root(&args) {
+                    Ok(vault_root) => ai.begin_session_start(vault_root),
+                    Err(error) => return Some(Err(error)),
+                };
+                let start = match start {
+                    Ok(start) => start,
+                    Err(error) => return Some(Err(error)),
+                };
+                match command {
+                    "ai_create_session" => {
+                        Deferred::new(None, move || ai.create_session(&args, start))
+                    }
+                    "ai_load_runtime_session" => {
+                        Deferred::new(chat, move || ai.load_runtime_session(&args, start))
+                    }
+                    "ai_resume_runtime_session" => {
+                        Deferred::new(chat, move || ai.resume_runtime_session(&args, start))
+                    }
+                    "ai_continue_custom_runtime_session" => Deferred::new(chat, move || {
+                        ai.continue_custom_runtime_session(&args, start)
+                    }),
+                    _ => Deferred::new(chat, move || ai.fork_runtime_session(&args, start)),
+                }
+            }
+            "ai_load_session" => Deferred::new(chat, move || ai.load_session(&args)),
+            "ai_set_model" => Deferred::new(chat, move || ai.set_model(&args)),
+            "ai_set_mode" => Deferred::new(chat, move || ai.set_mode(&args)),
+            "ai_set_config_option" => Deferred::new(chat, move || ai.set_config_option(&args)),
+            "ai_start_conversation_turn" => {
+                Deferred::new(chat, move || ai.start_conversation_turn(&args))
+            }
+            "ai_send_message" => {
+                let history = Arc::clone(&self.ai_history);
+                Deferred::new(chat, move || ai.send_message(&args, &history))
+            }
+            // Stopping can take seconds, and may need a permission answered.
+            "ai_cancel_turn" => {
+                Deferred::with_steps(chat, move || match ai.start_cancel_turn(&args) {
+                    Ok(cancellation) if cancellation.waits_for_turn() => {
+                        Step::Wait(Box::new(move || cancellation.finish()))
+                    }
+                    Ok(cancellation) => Step::Done(cancellation.finish()),
+                    Err(error) => Step::Done(Err(error)),
+                })
+            }
+            "ai_respond_permission" => Deferred::new(chat, move || ai.respond_permission(&args)),
+            "ai_register_file_baseline" => {
+                Deferred::new(chat, move || ai.register_file_baseline(&args))
+            }
+            "ai_delete_runtime_session" => {
+                Deferred::new(chat, move || ai.delete_runtime_session(&args))
+            }
+            "ai_delete_runtime_sessions_for_vault" => {
+                let stopping = self
+                    .optional_open_vault_root(&args)
+                    .and_then(|vault_root| ai.remove_runtime_sessions_for_vault(vault_root));
+                match stopping {
+                    Ok(stopping) => Deferred::new(None, move || stopping.finish()),
+                    Err(error) => return Some(Err(error)),
+                }
+            }
+            "ai_get_setup_status" => Deferred::new(setup, move || ai.get_setup_status(&args)),
+            "ai_get_environment_diagnostics" => {
+                Deferred::new(setup, move || Ok(ai.get_environment_diagnostics()))
+            }
+            "ai_update_setup" => Deferred::new(setup, move || ai.update_setup(&args)),
+            "ai_start_auth_terminal_session" => {
+                Deferred::new(setup, move || ai.start_auth_terminal_session(&args))
+            }
+            // A login waits for the browser, so it must not hold back the setup.
+            "ai_start_auth" => Deferred::new(None, move || ai.start_auth(&args)),
+            "ai_logout" => Deferred::new(None, move || ai.logout(&args)),
+            _ => return None,
+        }))
+    }
+
     fn invoke(
         &mut self,
         command: &str,
@@ -860,57 +961,20 @@ impl NativeBackend {
             "ai_delete_custom_runtime" => self.ai.delete_custom_runtime(&args),
             "ai_restore_custom_runtime" => self.ai.restore_custom_runtime(&args),
             "ai_verify_custom_runtime" => self.ai.verify_custom_runtime(&args),
-            "ai_get_setup_status" => self.ai.get_setup_status(&args),
-            "ai_get_environment_diagnostics" => Ok(self.ai.get_environment_diagnostics()),
-            "ai_update_setup" => self.ai.update_setup(&args),
-            "ai_start_auth" => self.ai.start_auth(&args),
-            "ai_logout" => self.ai.logout(&args),
             "ai_list_sessions" => {
                 let vault_root = self.optional_open_vault_root(&args)?;
                 self.ai.list_sessions(vault_root)
             }
-            "ai_load_session" => self.ai.load_session(&args),
-            "ai_load_runtime_session" => {
-                let vault_root = self.optional_open_vault_root(&args)?;
-                self.ai.load_runtime_session(&args, vault_root)
-            }
-            "ai_resume_runtime_session" => {
-                let vault_root = self.optional_open_vault_root(&args)?;
-                self.ai.resume_runtime_session(&args, vault_root)
-            }
-            "ai_continue_custom_runtime_session" => {
-                let vault_root = self.optional_open_vault_root(&args)?;
-                self.ai.continue_custom_runtime_session(&args, vault_root)
-            }
-            "ai_fork_runtime_session" => {
-                let vault_root = self.optional_open_vault_root(&args)?;
-                self.ai.fork_runtime_session(&args, vault_root)
-            }
-            "ai_create_session" => {
-                let vault_root = self.optional_open_vault_root(&args)?;
-                self.ai.create_session(&args, vault_root)
-            }
-            "ai_set_model" => self.ai.set_model(&args),
-            "ai_set_mode" => self.ai.set_mode(&args),
-            "ai_set_config_option" => self.ai.set_config_option(&args),
-            "ai_start_conversation_turn" => self.ai.start_conversation_turn(&args),
-            "ai_send_message" => self.ai.send_message(&args, &self.ai_history),
-            "ai_cancel_turn" => self.ai.cancel_turn(&args),
-            "ai_respond_permission" => self.ai.respond_permission(&args),
             "ai_respond_user_input" => self.ai.respond_user_input(&args),
             "ai_respond_url_elicitation" => self.ai.respond_url_elicitation(&args),
-            "ai_delete_runtime_session" => self.ai.delete_runtime_session(&args),
-            "ai_delete_runtime_sessions_for_vault" => {
-                let vault_root = self.optional_open_vault_root(&args)?;
-                self.ai.delete_runtime_sessions_for_vault(vault_root)
-            }
-            "ai_register_file_baseline" => self.ai.register_file_baseline(&args),
             "forget_ai_history_device_data" => {
                 let vault_path = required_string(&args, &["vaultPath", "vault_path"])?;
                 let active_vault_path =
                     optional_nullable_string(&args, &["activeVaultPath", "active_vault_path"])
                         .map(PathBuf::from);
                 self.ai_history
+                    .lock()
+                    .map_err(|error| format!("Internal AI history state error: {error}"))?
                     .forget_device_data(Path::new(&vault_path), active_vault_path.as_deref())?;
                 Ok(json!(null))
             }
@@ -919,11 +983,13 @@ impl NativeBackend {
                 // backend, rather than a renderer-selected path, resolves the
                 // single canonical storage root for the open vault.
                 let vault_root = self.required_open_vault_root(&args)?;
-                self.ai_history.invoke(command, &vault_root, args)
+                self.ai_history
+                    .lock()
+                    .map_err(|error| format!("Internal AI history state error: {error}"))?
+                    .invoke(command, &vault_root, args)
             }
             "ai_get_text_file_hash" => self.ai_get_text_file_hash(args),
             "ai_restore_text_file" => self.ai_restore_text_file(args),
-            "ai_start_auth_terminal_session" => self.ai.start_auth_terminal_session(&args),
             "ai_write_auth_terminal_session" => self.ai.write_auth_terminal_session(&args),
             "ai_resize_auth_terminal_session" => self.ai.resize_auth_terminal_session(&args),
             "ai_close_auth_terminal_session" => self.ai.close_auth_terminal_session(&args),
@@ -3136,7 +3202,47 @@ fn write_output(output: &RpcOutput) -> io::Result<()> {
     stdout.flush()
 }
 
+fn rpc_response(id: Value, result: Result<Value, String>) -> RpcOutput {
+    match result {
+        Ok(result) => RpcOutput::Response {
+            id,
+            ok: true,
+            result: Some(result),
+            error: None,
+        },
+        Err(error) => RpcOutput::Response {
+            id,
+            ok: false,
+            result: None,
+            error: Some(error),
+        },
+    }
+}
+
+fn dispatch(
+    backend: &Arc<Mutex<NativeBackend>>,
+    lanes: &Lanes,
+    request: RpcRequest,
+    respond: impl FnOnce(RpcOutput) + Send + 'static,
+) {
+    let RpcRequest { id, command, args } = request;
+    let mut state = backend.lock().unwrap();
+    match state.deferred(&command, &args) {
+        Some(Ok(request)) => {
+            drop(state);
+            lanes.start(request, move |result| respond(rpc_response(id, result)));
+        }
+        Some(Err(error)) => respond(rpc_response(id, Err(error))),
+        None => {
+            let result = state.invoke(&command, args, backend);
+            drop(state);
+            respond(rpc_response(id, result));
+        }
+    }
+}
+
 fn main() {
+    codex_launch::launch_if_requested();
     let stdin = io::stdin();
     let (event_tx, event_rx) = mpsc::channel::<RpcOutput>();
     thread::spawn(move || {
@@ -3148,6 +3254,7 @@ fn main() {
         }
     });
     let backend = Arc::new(Mutex::new(NativeBackend::new(event_tx)));
+    let lanes = Lanes::default();
 
     for line in stdin.lock().lines() {
         let line = match line {
@@ -3164,33 +3271,14 @@ fn main() {
         let request: Result<RpcRequest, _> = serde_json::from_str(&line);
         let output = match request {
             Ok(request) => {
-                let id = request.id.clone();
-                let result =
-                    backend
-                        .lock()
-                        .unwrap()
-                        .invoke(&request.command, request.args, &backend);
-                match result {
-                    Ok(result) => RpcOutput::Response {
-                        id,
-                        ok: true,
-                        result: Some(result),
-                        error: None,
-                    },
-                    Err(error) => RpcOutput::Response {
-                        id,
-                        ok: false,
-                        result: None,
-                        error: Some(error),
-                    },
-                }
+                dispatch(&backend, &lanes, request, |output| {
+                    if let Err(error) = write_output(&output) {
+                        eprintln!("Failed to write response: {error}");
+                    }
+                });
+                continue;
             }
-            Err(error) => RpcOutput::Response {
-                id: Value::Null,
-                ok: false,
-                result: None,
-                error: Some(format!("Invalid request: {error}")),
-            },
+            Err(error) => rpc_response(Value::Null, Err(format!("Invalid request: {error}"))),
         };
 
         if let Err(error) = write_output(&output) {
@@ -3207,6 +3295,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn invoke(
         backend: &Arc<Mutex<NativeBackend>>,
@@ -3251,6 +3340,53 @@ mod tests {
             }
             output => panic!("expected vault change event, got {output:?}"),
         }
+    }
+
+    #[test]
+    fn requests_that_wait_on_a_runtime_are_answered_outside_the_rpc_loop() {
+        let (event_tx, _event_rx) = mpsc::channel::<RpcOutput>();
+        let backend = Arc::new(Mutex::new(NativeBackend::new(event_tx)));
+        let lanes = Lanes::default();
+        let request = |command: &str, args: Value| {
+            let (tx, rx) = mpsc::channel();
+            let request = RpcRequest {
+                id: json!(command),
+                command: command.into(),
+                args,
+            };
+            dispatch(&backend, &lanes, request, move |output| {
+                tx.send((thread::current().id(), output)).unwrap();
+            });
+            let (thread, output) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let RpcOutput::Response { id, ok, error, .. } = output else {
+                panic!("expected a response");
+            };
+            assert_eq!(id, command);
+            (thread != thread::current().id(), ok, error)
+        };
+        for command in [
+            "ai_load_session",
+            "ai_set_model",
+            "ai_send_message",
+            "ai_cancel_turn",
+            "ai_delete_runtime_session",
+        ] {
+            let args = json!({"sessionId":"missing", "modelId":"m", "content":"hi"});
+            let (outside, ok, error) = request(command, args);
+            assert!(outside && !ok, "{command}");
+            assert_eq!(
+                error.unwrap().to_lowercase(),
+                match command {
+                    "ai_cancel_turn" => "ai session not found",
+                    _ => "ai session not found: missing",
+                }
+            );
+        }
+        assert!(request("ai_delete_runtime_sessions_for_vault", json!({})).0);
+        // Errors that depend on the open vaults are settled in request order.
+        let closed = json!({"vaultPath":"/not-open", "input":{}});
+        assert!(!request("ai_create_session", closed).1);
+        assert_eq!(request("ping", json!({})), (false, true, None));
     }
 
     #[test]

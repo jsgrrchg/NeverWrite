@@ -577,6 +577,10 @@ export interface AIChatSession {
     parentSessionId?: string | null;
     runtimeSessionId?: string | null;
     closedAt?: string | null;
+    subagentState?: string | null;
+    subagentStopReason?: string | null;
+    subagentBackgroundCount?: number;
+    canCancelSubagent?: boolean;
     /**
      * For the "claude-code-terminal" pseudo-runtime: the terminal runtime this
      * agent entry stands in for. Clicking the entry focuses that terminal tab
@@ -656,6 +660,10 @@ export interface AIBackendSessionPayload {
     parent_session_id?: string | null;
     runtime_session_id?: string | null;
     closed_at?: string | null;
+    subagent_state?: string | null;
+    subagent_stop_reason?: string | null;
+    subagent_background_count?: number;
+    can_cancel_subagent?: boolean;
     title?: string | null;
     runtime_id: string;
     runtime_display_name?: string | null;

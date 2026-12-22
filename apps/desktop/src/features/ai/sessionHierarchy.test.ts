@@ -51,6 +51,24 @@ describe("buildAiSessionHierarchyGroups", () => {
         );
     });
 
+    it("shows a grandchild under its immediate parent, including in filtered results", () => {
+        const sessions = [
+            session("root", "Root"),
+            session("worker", "Worker", { parentSessionId: "root", runtimeSessionId: "task" }),
+            session("sibling", "Worker", { parentSessionId: "root" }),
+            session("leaf", "Needle", { parentSessionId: "task" }),
+        ];
+        const [group] = buildAiSessionHierarchyGroups({
+            sessions,
+            normalizedFilter: "needle",
+            openSessionIds: new Set(["leaf"]),
+        }).groups;
+        expect(group.sessionIds).toEqual(["root", "worker", "leaf", "sibling"]);
+        expect(group.visibleChildren.map(child => child.sessionId)).toEqual(["worker", "leaf"]);
+        expect(group.ancestry.get("leaf")).toEqual({ parent: sessions[1], depth: 2 });
+        expect(group.hasOpenSession).toBe(true);
+    });
+
     it("keeps child search matches visible with parent context", () => {
         const parent = session("parent", "Quarterly planning");
         const child = session("child", "Investigate tokenizer regression", {

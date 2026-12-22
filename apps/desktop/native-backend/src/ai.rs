@@ -1,3 +1,6 @@
+mod codex_prompts;
+mod codex_v2;
+mod turns;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -9,7 +12,8 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::schema::{
     AuthenticateRequest, AvailableCommand, AvailableCommandInput, AvailableCommandsUpdate,
     CancelNotification, ClientCapabilities, CompleteElicitationNotification, ContentBlock,
     ContentChunk, CreateElicitationRequest, CreateElicitationResponse, ElicitationAcceptAction,
@@ -26,8 +30,7 @@ use agent_client_protocol::schema::v1::{
     SetSessionModeRequest, TextResourceContents, ToolCall, ToolCallContent, ToolCallStatus,
     ToolCallUpdate, ToolKind,
 };
-use agent_client_protocol::schema::ProtocolVersion;
-use agent_client_protocol::{Agent, ByteStreams, Client, ConnectionTo};
+use agent_client_protocol::{v1::ConnectionTo, Agent, ByteStreams, Client};
 use agent_client_protocol_schema::v1::LlmProtocol;
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use neverwrite_ai::{
@@ -125,6 +128,11 @@ const CODEX_ACP_SHUTDOWN_COMPLETE_EVENT_TYPE: &str = "shutdown_complete";
 
 fn neverwrite_acp_client_capabilities(runtime_id: &str) -> ClientCapabilities {
     let capabilities = ClientCapabilities::new().fs(FileSystemCapabilities::new());
+    let capabilities = if runtime_id == CODEX_RUNTIME_ID {
+        capabilities.subagents(agent_client_protocol::v1::schema::SubagentCapabilities::new())
+    } else {
+        capabilities
+    };
     // Keep Grok's advertised surface unchanged when moving to the shared actor.
     if runtime_id == GROK_RUNTIME_ID {
         return capabilities;
@@ -148,6 +156,9 @@ const AUTH_TERMINAL_DEFAULT_ROWS: u16 = 28;
 const AUTH_TERMINAL_MONITOR_INTERVAL: Duration = Duration::from_millis(120);
 const AUTH_TERMINAL_OUTPUT_CHUNK_SIZE: usize = 4096;
 const ACP_SESSION_START_TIMEOUT: Duration = Duration::from_secs(15);
+const DISCARDED_START_MESSAGE: &str = "The chat was closed before its AI runtime was ready.";
+/// The app terminates the backend 1.5 seconds after asking it to close.
+const DISCARDED_START_TIMEOUT: Duration = Duration::from_secs(1);
 const ACP_STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const ACP_RUNTIME_CONFIGURATION_ERROR_MARKER: &[u8] = b"error loading config:";
 const ACP_RUNTIME_CONFIGURATION_INVALID_DIAGNOSTIC: &str =
@@ -563,6 +574,7 @@ impl RuntimeSecretStore for InMemoryRuntimeSecretStore {
 struct RuntimeSetupStore {
     path: PathBuf,
     secrets: Arc<dyn RuntimeSecretStore>,
+    updating: Arc<Mutex<()>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -577,7 +589,19 @@ impl RuntimeSetupStore {
     }
 
     fn with_secret_store(path: PathBuf, secrets: Arc<dyn RuntimeSecretStore>) -> Self {
-        Self { path, secrets }
+        Self {
+            path,
+            secrets,
+            updating: Arc::default(),
+        }
+    }
+
+    /// Held from reading the setup to storing it. Requests that change it can
+    /// overlap, and the last one must not undo the others.
+    fn begin_update(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.updating
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn default_secret_store() -> Arc<dyn RuntimeSecretStore> {
@@ -957,12 +981,67 @@ struct NativeAiInner {
     conversation_turn_bindings: HashMap<String, ConversationTurnBindingOwner>,
     setup: HashMap<String, RuntimeSetupState>,
     setup_load_error: Option<String>,
+    starting: HashMap<u64, StartingSession>,
+}
+
+struct StartingSession {
+    vault_root: Option<PathBuf>,
+    discarded: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+/// A session being started. Closing its vault while the runtime is getting
+/// ready discards it and stops the process.
+pub(crate) struct SessionStart {
+    inner: Arc<Mutex<NativeAiInner>>,
+    id: u64,
+    vault_root: Option<PathBuf>,
+    discarded: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+impl SessionStart {
+    fn is_discarded(&self) -> bool {
+        *self.discarded.borrow()
+    }
+
+    fn discard(&self) {
+        self.discarded.send_replace(true);
+    }
+}
+
+impl Drop for SessionStart {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.inner.lock() {
+            state.starting.remove(&self.id);
+        }
+    }
+}
+
+/// Runtime processes whose sessions were already removed.
+pub(crate) struct StoppingRuntimes(Vec<AcpSessionHandle>);
+
+impl StoppingRuntimes {
+    pub(crate) fn finish(self) -> Result<Value, String> {
+        for handle in self.0 {
+            handle.shutdown()?;
+        }
+        Ok(json!(null))
+    }
+}
+
+/// The ACP version a runtime is driven with, decided when its command is resolved.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum AcpProtocol {
+    #[default]
+    V1,
+    /// Only the bundled Codex adapter. Custom Codex executables may predate v2.
+    V2,
 }
 
 #[derive(Clone)]
 struct AcpProcessSpec {
     program: PathBuf,
     args: Vec<String>,
+    protocol: AcpProtocol,
     cwd: PathBuf,
     env: HashMap<String, String>,
     runtime_id: String,
@@ -1004,6 +1083,7 @@ struct AcpAuthHandshakeRequest {
 #[derive(Debug, Clone)]
 struct AcpSessionHandle {
     process_id: u64,
+    protocol: AcpProtocol,
     command_tx: tokio::sync::mpsc::UnboundedSender<AcpCommand>,
     prompt_capabilities: Arc<Mutex<AcpPromptCapabilities>>,
 }
@@ -1178,6 +1258,8 @@ enum AcpCommand {
         option_id: Option<String>,
         response_tx: mpsc::Sender<Result<(), String>>,
     },
+    /// The session is in the shared state and the UI has been told about it.
+    Registered,
     Shutdown {
         response_tx: mpsc::Sender<Result<(), String>>,
     },
@@ -1262,6 +1344,9 @@ impl NativeAi {
                 .inner
                 .lock()
                 .map_err(|error| format!("Internal AI state error: {error}"))?;
+            for starting in state.starting.values() {
+                starting.discarded.send_replace(true);
+            }
             let session_ids = state.sessions.keys().cloned().collect::<Vec<_>>();
             let mut runtime_handles = HashMap::new();
             for managed in state.sessions.drain().map(|(_, managed)| managed) {
@@ -1297,6 +1382,7 @@ impl NativeAi {
             .into_values()
             .filter_map(|handle| handle.shutdown().err())
             .collect::<Vec<_>>();
+        self.wait_for_discarded_starts();
         if errors.is_empty() {
             Ok(())
         } else {
@@ -1304,6 +1390,19 @@ impl NativeAi {
                 "Failed to stop one or more AI runtime processes: {}",
                 errors.join("; ")
             ))
+        }
+    }
+
+    /// Lets the runtimes that were still starting stop before the backend exits.
+    fn wait_for_discarded_starts(&self) {
+        let deadline = Instant::now() + DISCARDED_START_TIMEOUT;
+        while Instant::now() < deadline
+            && self
+                .inner
+                .lock()
+                .is_ok_and(|state| !state.starting.is_empty())
+        {
+            thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -1355,17 +1454,21 @@ impl NativeAi {
         if is_custom_acp_runtime_id(&runtime_id) {
             return Ok(json!(self.custom_runtimes.setup_status(&runtime_id)?));
         }
-        let state = self
-            .inner
-            .lock()
-            .map_err(|error| format!("Internal AI state error: {error}"))?;
-        if let Some(message) = state.setup_load_error.clone() {
+        let (setup, setup_load_error) = {
+            let state = self
+                .inner
+                .lock()
+                .map_err(|error| format!("Internal AI state error: {error}"))?;
+            (
+                state.setup.get(&runtime_id).cloned().unwrap_or_default(),
+                state.setup_load_error.clone(),
+            )
+        };
+        if let Some(message) = setup_load_error {
             return Ok(json!(setup_load_error_status_for(&runtime_id, message)?));
         }
-        Ok(json!(setup_status_for(
-            &runtime_id,
-            state.setup.get(&runtime_id).cloned().unwrap_or_default(),
-        )?))
+        // Checking a login can run the provider's CLI, so the state is not held.
+        Ok(json!(setup_status_for(&runtime_id, setup)?))
     }
 
     pub(crate) fn get_environment_diagnostics(&self) -> Value {
@@ -1462,16 +1565,8 @@ impl NativeAi {
                 .ok_or_else(|| "Missing argument: input".to_string())?,
         )
         .map_err(|error| error.to_string())?;
-        let (mut pending_setup, setup_load_error) = {
-            let state = self
-                .inner
-                .lock()
-                .map_err(|error| format!("Internal AI state error: {error}"))?;
-            (state.setup.clone(), state.setup_load_error.clone())
-        };
-        if setup_load_error.is_some() {
-            pending_setup = self.setup_store.load().map_err(runtime_setup_load_error)?;
-        }
+        let _updating = self.setup_store.begin_update();
+        let mut pending_setup = self.stored_setup()?;
         let setup = pending_setup.entry(runtime_id.clone()).or_default();
 
         if let Some(custom_binary_path) = input.custom_binary_path.clone() {
@@ -1523,17 +1618,22 @@ impl NativeAi {
             let spec = acp_process_spec(&runtime_id, &setup, cwd)?;
             run_acp_auth(spec, method_id.clone())?;
 
-            let mut state = self
-                .inner
-                .lock()
-                .map_err(|error| format!("Internal AI state error: {error}"))?;
-            let setup = state.setup.entry(runtime_id.clone()).or_default();
-            setup.auth_method = Some(method_id.clone());
-            setup.auth_ready = true;
-            setup.message = None;
-            return Ok(json!(setup_status_for(&runtime_id, setup.clone())?));
+            let _updating = self.setup_store.begin_update();
+            let setup = {
+                let mut state = self
+                    .inner
+                    .lock()
+                    .map_err(|error| format!("Internal AI state error: {error}"))?;
+                let setup = state.setup.entry(runtime_id.clone()).or_default();
+                setup.auth_method = Some(method_id.clone());
+                setup.auth_ready = true;
+                setup.message = None;
+                setup.clone()
+            };
+            return Ok(json!(setup_status_for(&runtime_id, setup)?));
         }
 
+        let _updating = self.setup_store.begin_update();
         let mut state = self
             .inner
             .lock()
@@ -1546,7 +1646,22 @@ impl NativeAi {
         } else {
             Some(ELECTRON_AI_INTERACTIVE_AUTH_UNAVAILABLE.to_string())
         };
-        Ok(json!(setup_status_for(&runtime_id, setup.clone())?))
+        let setup = setup.clone();
+        drop(state);
+        Ok(json!(setup_status_for(&runtime_id, setup)?))
+    }
+
+    fn stored_setup(&self) -> Result<HashMap<String, RuntimeSetupState>, String> {
+        {
+            let state = self
+                .inner
+                .lock()
+                .map_err(|error| format!("Internal AI state error: {error}"))?;
+            if state.setup_load_error.is_none() {
+                return Ok(state.setup.clone());
+            }
+        }
+        self.setup_store.load().map_err(runtime_setup_load_error)
     }
 
     pub(crate) fn logout(&self, args: &Value) -> Result<Value, String> {
@@ -1554,25 +1669,15 @@ impl NativeAi {
         validate_runtime_id(&runtime_id)?;
         let cwd = resolve_auth_terminal_cwd(args.get("vaultPath").and_then(Value::as_str))?;
 
-        let (setup_snapshot, setup_load_error) = {
-            let state = self
-                .inner
-                .lock()
-                .map_err(|error| format!("Internal AI state error: {error}"))?;
-            (state.setup.clone(), state.setup_load_error.clone())
-        };
-        let mut pending_setup = if setup_load_error.is_some() {
-            self.setup_store.load().map_err(runtime_setup_load_error)?
-        } else {
-            setup_snapshot
-        };
-        let setup_for_logout = pending_setup.get(&runtime_id).cloned().unwrap_or_default();
-
-        if should_run_acp_logout(&runtime_id, &setup_for_logout) {
-            let spec = acp_process_spec(&runtime_id, &setup_for_logout, cwd)?;
+        let setup = self.stored_setup()?.remove(&runtime_id).unwrap_or_default();
+        if should_run_acp_logout(&runtime_id, &setup) {
+            let spec = acp_process_spec(&runtime_id, &setup, cwd)?;
             run_acp_logout(spec)?;
         }
 
+        // Signing out takes a while. Start again from the setup of this moment.
+        let _updating = self.setup_store.begin_update();
+        let mut pending_setup = self.stored_setup()?;
         let setup = pending_setup.entry(runtime_id.clone()).or_default();
         clear_runtime_auth_state(&runtime_id, setup);
         let status = setup_status_for(&runtime_id, setup.clone())?;
@@ -1711,14 +1816,84 @@ impl NativeAi {
         Ok(json!(null))
     }
 
+    /// Call it in RPC order, so that closing the vault later discards the session.
+    pub(crate) fn begin_session_start(
+        &self,
+        vault_root: Option<PathBuf>,
+    ) -> Result<SessionStart, String> {
+        let id = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let discarded = Arc::new(tokio::sync::watch::Sender::new(false));
+        self.inner
+            .lock()
+            .map_err(|error| format!("Internal AI state error: {error}"))?
+            .starting
+            .insert(
+                id,
+                StartingSession {
+                    vault_root: vault_root.clone(),
+                    discarded: Arc::clone(&discarded),
+                },
+            );
+        Ok(SessionStart {
+            inner: Arc::clone(&self.inner),
+            id,
+            vault_root,
+            discarded,
+        })
+    }
+
+    fn register_session(
+        &self,
+        start: SessionStart,
+        session: &mut AiSession,
+        additional_roots: Vec<PathBuf>,
+        handle: Option<AcpSessionHandle>,
+    ) -> Result<(), String> {
+        session.status = AiSessionStatus::Idle;
+        let discarded = {
+            let mut state = self
+                .inner
+                .lock()
+                .map_err(|error| format!("Internal AI state error: {error}"))?;
+            // Vaults are closed under the same lock, so this cannot change here.
+            let discarded = start.is_discarded();
+            if !discarded {
+                state.sessions.insert(
+                    session.session_id.clone(),
+                    ManagedAiSession {
+                        session: session.clone(),
+                        vault_root: start.vault_root.clone(),
+                        additional_roots,
+                        runtime_handle: handle.clone(),
+                        active_turn_id: None,
+                    },
+                );
+                touch_session(&mut state, &session.session_id);
+            }
+            discarded
+        };
+        if discarded {
+            if let Some(handle) = handle {
+                // The process may already be gone.
+                let _ = handle.shutdown();
+            }
+            return Err(DISCARDED_START_MESSAGE.to_string());
+        }
+        self.emit_session(AI_SESSION_CREATED_EVENT, session);
+        if let Some(handle) = handle {
+            handle.announce_registered();
+        }
+        Ok(())
+    }
+
     pub(crate) fn create_session(
         &self,
         args: &Value,
-        vault_root: Option<PathBuf>,
+        start: SessionStart,
     ) -> Result<Value, String> {
         let input: AiCreateSessionInput = input_from_args(args)?;
         let normalized = normalize_additional_roots(input.additional_roots);
-        let vault_root_for_spec = vault_root.clone().ok_or_else(|| {
+        let vault_root = start.vault_root.clone().ok_or_else(|| {
             "An open vault is required to start an AI runtime session.".to_string()
         })?;
         let (spec, setup, custom_identity) = if is_custom_acp_runtime_id(&input.runtime_id) {
@@ -1729,7 +1904,7 @@ impl NativeAi {
                 launch.launch_fingerprint.clone(),
             );
             (
-                custom_acp_process_spec(launch, vault_root_for_spec),
+                custom_acp_process_spec(launch, vault_root),
                 RuntimeSetupState::default(),
                 Some(identity),
             )
@@ -1745,7 +1920,7 @@ impl NativeAi {
                     .cloned()
                     .unwrap_or_default()
             };
-            let spec = acp_process_spec(&input.runtime_id, &setup, vault_root_for_spec)?;
+            let spec = acp_process_spec(&input.runtime_id, &setup, vault_root)?;
             (spec, setup, None)
         };
         let created = match start_acp_session(
@@ -1754,6 +1929,7 @@ impl NativeAi {
                 additional_directories: normalized.kept.clone(),
             },
             self.acp_actor_context(),
+            &start,
         ) {
             Ok(created) => created,
             Err(error) => {
@@ -1779,62 +1955,37 @@ impl NativeAi {
             session.runtime_launch_fingerprint = Some(launch_fingerprint);
         }
 
-        let mut state = self
-            .inner
-            .lock()
-            .map_err(|error| format!("Internal AI state error: {error}"))?;
-        session.status = AiSessionStatus::Idle;
-        state.sessions.insert(
-            session.session_id.clone(),
-            ManagedAiSession {
-                session: session.clone(),
-                vault_root,
-                additional_roots: normalized.kept,
-                runtime_handle: Some(handle),
-                active_turn_id: None,
-            },
-        );
-        touch_session(&mut state, &session.session_id);
-        drop(state);
-
-        self.emit_session(AI_SESSION_CREATED_EVENT, &session);
+        self.register_session(start, &mut session, normalized.kept, Some(handle))?;
         Ok(json!(session))
     }
 
     pub(crate) fn load_runtime_session(
         &self,
         args: &Value,
-        vault_root: Option<PathBuf>,
+        start: SessionStart,
     ) -> Result<Value, String> {
         let input: AiRuntimeSessionInput = input_from_args(args)?;
         let normalized = normalize_additional_roots(input.additional_roots);
         let mut session = new_session_with_id(&input.runtime_id, input.session_id)?;
         session.additional_roots = additional_roots_to_strings(&normalized.kept);
         session.discarded_additional_roots = normalized.discarded.clone();
-        let mut state = self
-            .inner
-            .lock()
-            .map_err(|error| format!("Internal AI state error: {error}"))?;
-        state.sessions.insert(
-            session.session_id.clone(),
-            ManagedAiSession {
-                session: session.clone(),
-                vault_root,
-                additional_roots: normalized.kept,
-                runtime_handle: None,
-                active_turn_id: None,
-            },
-        );
-        touch_session(&mut state, &session.session_id);
-        drop(state);
-        self.emit_session("ai://session-created", &session);
+        self.register_session(start, &mut session, normalized.kept, None)?;
         Ok(json!(session))
     }
 
     pub(crate) fn resume_runtime_session(
         &self,
         args: &Value,
-        vault_root: Option<PathBuf>,
+        start: SessionStart,
+    ) -> Result<Value, String> {
+        self.restore_runtime_session(args, start, false)
+    }
+
+    fn restore_runtime_session(
+        &self,
+        args: &Value,
+        start: SessionStart,
+        fork: bool,
     ) -> Result<Value, String> {
         let input: AiRuntimeSessionInput = input_from_args(args)?;
         let normalized = normalize_additional_roots(input.additional_roots);
@@ -1845,7 +1996,7 @@ impl NativeAi {
             ));
         }
 
-        let vault_root_for_spec = vault_root.clone().ok_or_else(|| {
+        let vault_root = start.vault_root.clone().ok_or_else(|| {
             "An open vault is required to resume an AI runtime session.".to_string()
         })?;
         let setup = {
@@ -1859,8 +2010,13 @@ impl NativeAi {
                 .cloned()
                 .unwrap_or_default()
         };
-        let spec = acp_process_spec(&input.runtime_id, &setup, vault_root_for_spec)?;
-        let start_mode = if input.runtime_id == PI_RUNTIME_ID {
+        let spec = acp_process_spec(&input.runtime_id, &setup, vault_root)?;
+        let start_mode = if fork {
+            AcpSessionStartMode::Fork {
+                session_id: input.session_id,
+                additional_directories: normalized.kept.clone(),
+            }
+        } else if input.runtime_id == PI_RUNTIME_ID {
             AcpSessionStartMode::Load {
                 session_id: input.session_id,
                 additional_directories: normalized.kept.clone(),
@@ -1871,7 +2027,7 @@ impl NativeAi {
                 additional_directories: normalized.kept.clone(),
             }
         };
-        let created = match start_acp_session(spec, start_mode, self.acp_actor_context()) {
+        let created = match start_acp_session(spec, start_mode, self.acp_actor_context(), &start) {
             Ok(created) => created,
             Err(error) => {
                 if let Err(update_error) = self.invalidate_auth_after_session_start_error(
@@ -1890,32 +2046,14 @@ impl NativeAi {
         let handle = created.handle;
         session.discarded_additional_roots = normalized.discarded.clone();
 
-        let mut state = self
-            .inner
-            .lock()
-            .map_err(|error| format!("Internal AI state error: {error}"))?;
-        session.status = AiSessionStatus::Idle;
-        state.sessions.insert(
-            session.session_id.clone(),
-            ManagedAiSession {
-                session: session.clone(),
-                vault_root,
-                additional_roots: normalized.kept,
-                runtime_handle: Some(handle),
-                active_turn_id: None,
-            },
-        );
-        touch_session(&mut state, &session.session_id);
-        drop(state);
-
-        self.emit_session("ai://session-created", &session);
+        self.register_session(start, &mut session, normalized.kept, Some(handle))?;
         Ok(json!(session))
     }
 
     pub(crate) fn continue_custom_runtime_session(
         &self,
         args: &Value,
-        vault_root: Option<PathBuf>,
+        start: SessionStart,
     ) -> Result<Value, String> {
         const CHANGED_MESSAGE: &str = "This custom runtime definition changed since the chat was created. Continue with the modified configuration?";
         const MISSING_MESSAGE: &str = "This custom ACP runtime is no longer available. Restore it in Settings or start a new chat with another runtime.";
@@ -1961,7 +2099,7 @@ impl NativeAi {
             ));
         }
 
-        let vault_root_for_spec = vault_root.clone().ok_or_else(|| {
+        let vault_root = start.vault_root.clone().ok_or_else(|| {
             "An open vault is required to continue an AI runtime session.".to_string()
         })?;
         let launch = self.custom_runtimes.resolve_launch(&input.runtime_id)?;
@@ -1998,9 +2136,10 @@ impl NativeAi {
             AcpContinuationStrategy::NewSessionOnly => unreachable!(),
         };
         let created = match start_acp_session(
-            custom_acp_process_spec(launch, vault_root_for_spec),
+            custom_acp_process_spec(launch, vault_root),
             start_mode,
             self.acp_actor_context(),
+            &start,
         ) {
             Ok(created) => created,
             Err(AcpSessionStartError::ContinuationUnavailable(_)) => {
@@ -2015,26 +2154,7 @@ impl NativeAi {
         session.runtime_display_name = Some(identity.0);
         session.runtime_revision = Some(identity.1);
         session.runtime_launch_fingerprint = Some(identity.2);
-        session.status = AiSessionStatus::Idle;
-
-        let mut state = self
-            .inner
-            .lock()
-            .map_err(|error| format!("Internal AI state error: {error}"))?;
-        state.sessions.insert(
-            session.session_id.clone(),
-            ManagedAiSession {
-                session: session.clone(),
-                vault_root,
-                additional_roots: normalized.kept,
-                runtime_handle: Some(created.handle),
-                active_turn_id: None,
-            },
-        );
-        touch_session(&mut state, &session.session_id);
-        drop(state);
-
-        self.emit_session(AI_SESSION_CREATED_EVENT, &session);
+        self.register_session(start, &mut session, normalized.kept, Some(created.handle))?;
         Ok(json!(CustomRuntimeContinuationResult::Connected {
             session: Box::new(session),
         }))
@@ -2043,30 +2163,28 @@ impl NativeAi {
     pub(crate) fn fork_runtime_session(
         &self,
         args: &Value,
-        vault_root: Option<PathBuf>,
+        start: SessionStart,
     ) -> Result<Value, String> {
         let input: AiRuntimeSessionInput = input_from_args(args)?;
+        if input.runtime_id == CODEX_RUNTIME_ID && start.vault_root.is_some() {
+            let setup = self
+                .inner
+                .lock()
+                .map_err(|e| e.to_string())?
+                .setup
+                .get(CODEX_RUNTIME_ID)
+                .cloned()
+                .unwrap_or_default();
+            let resolved = resolve_acp_command(CODEX_RUNTIME_ID, &setup);
+            if resolved.protocol == AcpProtocol::V2 {
+                return self.restore_runtime_session(args, start, true);
+            }
+        }
         let normalized = normalize_additional_roots(input.additional_roots);
         let mut session = new_session(&input.runtime_id)?;
         session.additional_roots = additional_roots_to_strings(&normalized.kept);
         session.discarded_additional_roots = normalized.discarded.clone();
-        let mut state = self
-            .inner
-            .lock()
-            .map_err(|error| format!("Internal AI state error: {error}"))?;
-        state.sessions.insert(
-            session.session_id.clone(),
-            ManagedAiSession {
-                session: session.clone(),
-                vault_root,
-                additional_roots: normalized.kept,
-                runtime_handle: None,
-                active_turn_id: None,
-            },
-        );
-        touch_session(&mut state, &session.session_id);
-        drop(state);
-        self.emit_session("ai://session-created", &session);
+        self.register_session(start, &mut session, normalized.kept, None)?;
         Ok(json!(session))
     }
 
@@ -2145,7 +2263,7 @@ impl NativeAi {
     pub(crate) fn send_message(
         &self,
         args: &Value,
-        history_storage: &crate::ai_history::AiHistoryStorageService,
+        history_storage: &Mutex<crate::ai_history::AiHistoryStorageService>,
     ) -> Result<Value, String> {
         let session_id = required_string(args, &["sessionId", "session_id"])?;
         let content = required_string(args, &["content"])?;
@@ -2179,6 +2297,11 @@ impl NativeAi {
                         .to_string(),
                 );
             }
+            if managed.session.runtime_id == CODEX_RUNTIME_ID
+                && managed.session.parent_session_id.is_some()
+            {
+                return Err("Send instructions to the parent Codex session.".into());
+            }
             let handle = managed
                 .runtime_handle
                 .clone()
@@ -2211,21 +2334,98 @@ impl NativeAi {
         self.load_session(&json!({ "sessionId": session_id }))
     }
 
-    pub(crate) fn cancel_turn(&self, args: &Value) -> Result<Value, String> {
+    /// Sends the cancellation in RPC order. Codex acknowledges it once the turn
+    /// has stopped, so the caller must be able to wait without blocking other RPCs.
+    pub(crate) fn start_cancel_turn(&self, args: &Value) -> Result<TurnCancellation, String> {
         let session_id = required_string(args, &["sessionId", "session_id"])?;
+        let child_handle = {
+            let state = self.inner.lock().map_err(|e| e.to_string())?;
+            let managed = state
+                .sessions
+                .get(&session_id)
+                .ok_or("AI session not found")?;
+            if managed.session.runtime_id == CODEX_RUNTIME_ID
+                && managed.session.parent_session_id.is_some()
+            {
+                if !managed.session.can_cancel_subagent
+                    || !matches!(
+                        managed.session.subagent_state.as_deref(),
+                        Some("running" | "requires_action")
+                    )
+                {
+                    return Err("Codex has not enabled cancellation for this subagent.".into());
+                }
+                Some((
+                    managed
+                        .runtime_handle
+                        .clone()
+                        .ok_or("Subagent disconnected")?,
+                    managed.session.clone(),
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some((handle, session)) = child_handle {
+            let response = handle
+                .start_cancel(session.runtime_session_id.as_deref().unwrap_or(&session_id))?;
+            return Ok(TurnCancellation {
+                ai: self.clone(),
+                session_id,
+                child: Some(session),
+                handle: Some(handle),
+                response: Some(response),
+            });
+        }
         self.cancel_user_input_waiters_for_session(&session_id);
         self.cancel_url_elicitation_waiters_for_session(&session_id);
+        let handle = self.session_handle(&session_id)?;
+        let response = handle
+            .as_ref()
+            .map(|handle| handle.start_cancel(&session_id))
+            .transpose()?;
+        Ok(TurnCancellation {
+            ai: self.clone(),
+            session_id,
+            child: None,
+            handle,
+            response,
+        })
+    }
+
+    fn finish_cancel_turn(&self, cancellation: TurnCancellation) -> Result<Value, String> {
+        let TurnCancellation {
+            session_id,
+            child,
+            handle,
+            response,
+            ..
+        } = cancellation;
+        // The actor needs the session lock to process the idle notification
+        // that acknowledges a Codex cancellation.
+        if let Some(response) = response {
+            AcpSessionHandle::wait(response).map_err(AcpRequestError::into_message)?;
+        }
+        if let Some(session) = child {
+            self.cancel_user_input_waiters_for_session(&session_id);
+            self.cancel_url_elicitation_waiters_for_session(&session_id);
+            return Ok(json!(session));
+        }
         let session = {
-            let mut state = self
-                .inner
-                .lock()
-                .map_err(|error| format!("Internal AI state error: {error}"))?;
+            let mut state = self.inner.lock().map_err(|error| error.to_string())?;
             let managed = state
                 .sessions
                 .get_mut(&session_id)
                 .ok_or_else(|| format!("AI session not found: {session_id}"))?;
-            if let Some(handle) = managed.runtime_handle.clone() {
-                handle.cancel(&session_id)?;
+            if managed.runtime_handle.as_ref().map(|h| h.process_id)
+                != handle.as_ref().map(|h| h.process_id)
+            {
+                return Err("The AI session was replaced during cancellation.".into());
+            }
+            if handle.is_some_and(|handle| handle.tracks_turns()) {
+                // The actor already recorded the end of the turn. Another one may
+                // have started since, so do not report this session as idle.
+                return Ok(json!(managed.session));
             }
             managed.session.status = AiSessionStatus::Idle;
             managed.session.clone()
@@ -2355,14 +2555,20 @@ impl NativeAi {
         Ok(json!(null))
     }
 
-    pub(crate) fn delete_runtime_sessions_for_vault(
+    /// Removes the sessions at once. Only stopping their processes is left to wait for.
+    pub(crate) fn remove_runtime_sessions_for_vault(
         &self,
         vault_root: Option<PathBuf>,
-    ) -> Result<Value, String> {
+    ) -> Result<StoppingRuntimes, String> {
         let mut state = self
             .inner
             .lock()
             .map_err(|error| format!("Internal AI state error: {error}"))?;
+        for starting in state.starting.values() {
+            if starting.vault_root == vault_root {
+                starting.discarded.send_replace(true);
+            }
+        }
         let session_ids = state
             .sessions
             .iter()
@@ -2385,10 +2591,7 @@ impl NativeAi {
             self.tool_diffs.clear_session(&session_id);
         }
         drop(state);
-        for handle in shutdown_handles.into_values() {
-            handle.shutdown()?;
-        }
-        Ok(json!(null))
+        Ok(StoppingRuntimes(shutdown_handles.into_values().collect()))
     }
 
     pub(crate) fn register_file_baseline(&self, args: &Value) -> Result<Value, String> {
@@ -2457,16 +2660,8 @@ impl NativeAi {
         method_id: &str,
         setup: RuntimeSetupState,
     ) -> Result<(), String> {
-        let (mut pending_setup, setup_load_error) = {
-            let state = self
-                .inner
-                .lock()
-                .map_err(|error| format!("Internal AI state error: {error}"))?;
-            (state.setup.clone(), state.setup_load_error.clone())
-        };
-        if setup_load_error.is_some() {
-            pending_setup = self.setup_store.load().map_err(runtime_setup_load_error)?;
-        }
+        let _updating = self.setup_store.begin_update();
+        let mut pending_setup = self.stored_setup()?;
 
         let pending = pending_setup.entry(runtime_id.to_string()).or_default();
         *pending = setup;
@@ -2505,16 +2700,8 @@ impl NativeAi {
             return Ok(());
         }
 
-        let (mut pending_setup, setup_load_error) = {
-            let state = self
-                .inner
-                .lock()
-                .map_err(|error| format!("Internal AI state error: {error}"))?;
-            (state.setup.clone(), state.setup_load_error.clone())
-        };
-        if setup_load_error.is_some() {
-            pending_setup = self.setup_store.load().map_err(runtime_setup_load_error)?;
-        }
+        let _updating = self.setup_store.begin_update();
+        let mut pending_setup = self.stored_setup()?;
 
         let setup = pending_setup.entry(runtime_id.to_string()).or_default();
         if let Some(method) = claude_method {
@@ -2902,7 +3089,7 @@ impl NativeAi {
 fn resolve_managed_attachment_inputs(
     attachments: &mut [AiAttachmentInput],
     vault_root: Option<&Path>,
-    history_storage: &crate::ai_history::AiHistoryStorageService,
+    history_storage: &Mutex<crate::ai_history::AiHistoryStorageService>,
 ) -> Result<(), String> {
     for attachment in attachments {
         let Some(attachment_id) = attachment.managed_attachment_id.as_deref() else {
@@ -2921,8 +3108,10 @@ fn resolve_managed_attachment_inputs(
         }
         let vault_root = vault_root
             .ok_or_else(|| "Managed attachments require an open vault session.".to_string())?;
-        let (bytes, file_name, mime_type) =
-            history_storage.resolve_managed_attachment_for_runtime(vault_root, attachment_id)?;
+        let (bytes, file_name, mime_type) = history_storage
+            .lock()
+            .map_err(|error| format!("Internal AI history state error: {error}"))?
+            .resolve_managed_attachment_for_runtime(vault_root, attachment_id)?;
         if let Some(declared_file_name) = attachment.file_name.as_deref() {
             if declared_file_name != file_name {
                 return Err("Managed attachment file name does not match its blob.".to_string());
@@ -2940,6 +3129,27 @@ fn resolve_managed_attachment_inputs(
     Ok(())
 }
 
+/// A cancellation already sent to the runtime but not yet acknowledged.
+pub(crate) struct TurnCancellation {
+    ai: NativeAi,
+    session_id: String,
+    child: Option<AiSession>,
+    handle: Option<AcpSessionHandle>,
+    response: Option<mpsc::Receiver<Result<(), String>>>,
+}
+
+impl TurnCancellation {
+    pub(crate) fn waits_for_turn(&self) -> bool {
+        self.handle
+            .as_ref()
+            .is_some_and(|handle| handle.tracks_turns())
+    }
+
+    pub(crate) fn finish(self) -> Result<Value, String> {
+        self.ai.clone().finish_cancel_turn(self)
+    }
+}
+
 struct CreatedAcpSession {
     session: AiSession,
     handle: AcpSessionHandle,
@@ -2947,6 +3157,10 @@ struct CreatedAcpSession {
 
 #[derive(Debug, Clone)]
 enum AcpSessionStartMode {
+    Fork {
+        session_id: String,
+        additional_directories: Vec<PathBuf>,
+    },
     New {
         additional_directories: Vec<PathBuf>,
     },
@@ -2966,6 +3180,10 @@ impl AcpSessionStartMode {
             AcpSessionStartMode::New {
                 additional_directories,
             }
+            | AcpSessionStartMode::Fork {
+                additional_directories,
+                ..
+            }
             | AcpSessionStartMode::Resume {
                 additional_directories,
                 ..
@@ -2979,7 +3197,7 @@ impl AcpSessionStartMode {
 
     fn continuation_strategy(&self) -> Option<AcpContinuationStrategy> {
         match self {
-            Self::New { .. } => None,
+            Self::New { .. } | Self::Fork { .. } => None,
             Self::Resume { .. } => Some(AcpContinuationStrategy::Resume),
             Self::Load { .. } => Some(AcpContinuationStrategy::Load),
         }
@@ -3038,18 +3256,40 @@ impl AcpRequestError {
 }
 
 impl AcpSessionHandle {
+    /// With v2 the actor ends turns from the agent's own state, and only
+    /// acknowledges a cancellation once the turn has stopped.
+    fn tracks_turns(&self) -> bool {
+        self.protocol == AcpProtocol::V2
+    }
+
     fn request<T>(
         &self,
         build: impl FnOnce(mpsc::Sender<Result<T, String>>) -> AcpCommand,
     ) -> Result<T, AcpRequestError> {
+        Self::wait(self.send(build)?)
+    }
+
+    fn send<T>(
+        &self,
+        build: impl FnOnce(mpsc::Sender<Result<T, String>>) -> AcpCommand,
+    ) -> Result<mpsc::Receiver<Result<T, String>>, AcpRequestError> {
         let (response_tx, response_rx) = mpsc::channel();
         self.command_tx
             .send(build(response_tx))
             .map_err(|_| AcpRequestError::CommandChannelClosed)?;
-        response_rx
+        Ok(response_rx)
+    }
+
+    fn wait<T>(response: mpsc::Receiver<Result<T, String>>) -> Result<T, AcpRequestError> {
+        response
             .recv()
             .map_err(|_| AcpRequestError::ResponseChannelClosed)?
             .map_err(AcpRequestError::Remote)
+    }
+
+    fn announce_registered(&self) {
+        // A closed actor already reported its own disconnection.
+        let _ = self.command_tx.send(AcpCommand::Registered);
     }
 
     fn prompt_capabilities(&self) -> AcpPromptCapabilities {
@@ -3091,8 +3331,8 @@ impl AcpSessionHandle {
         .map_err(AcpRequestError::into_message)
     }
 
-    fn cancel(&self, session_id: &str) -> Result<(), String> {
-        self.request(|response_tx| AcpCommand::Cancel {
+    fn start_cancel(&self, session_id: &str) -> Result<mpsc::Receiver<Result<(), String>>, String> {
+        self.send(|response_tx| AcpCommand::Cancel {
             session_id: session_id.to_string(),
             response_tx,
         })
@@ -3125,6 +3365,8 @@ struct NativeAcpClient {
     user_input_waiters: Arc<Mutex<HashMap<String, ElicitationWaiter>>>,
     url_elicitation_waiters: Arc<Mutex<HashMap<String, UrlElicitationWaiter>>>,
     completed_url_elicitations: Arc<Mutex<VecDeque<String>>>,
+    directed_messages: Arc<Mutex<HashSet<(String, String)>>>,
+    turns: Arc<Mutex<HashMap<String, turns::TurnState>>>,
     suppressed_status_tool_calls: Arc<Mutex<HashSet<String>>>,
     tool_diffs: ToolDiffState,
     agent_writes: AgentWriteTracker,
@@ -3325,6 +3567,19 @@ impl NativeAcpClient {
     ) -> Option<AiToolActivityActionPayload> {
         if !self.allows_proprietary_actions() {
             return None;
+        }
+        for content in &tool_call.content {
+            if let ToolCallContent::Session(reference) = content {
+                if let Some(id) = self.find_app_session_id(&reference.session_id.0) {
+                    if id != session_id {
+                        return Some(AiToolActivityActionPayload {
+                            kind: "open_session".into(),
+                            session_id: id,
+                            label: None,
+                        });
+                    }
+                }
+            }
         }
         let meta = tool_call.meta.as_ref()?;
         let event_type = meta_string(meta, CODEX_ACP_EVENT_TYPE_KEY)?;
@@ -3777,15 +4032,29 @@ impl NativeAcpClient {
         let title =
             meta_string(meta, CODEX_ACP_AGENT_NICKNAME_KEY).or_else(|| meta_string(meta, "title"));
 
-        let mut state = self.session_state.lock().ok()?;
-        if let Some(existing) = state.sessions.values().find(|managed| {
-            managed.session.session_id == runtime_child_session_id
-                || managed.session.runtime_session_id.as_deref()
-                    == Some(runtime_child_session_id.as_str())
-        }) {
-            return Some(existing.session.clone());
-        }
+        self.register_child(
+            runtime_parent_session_id,
+            runtime_child_session_id,
+            title,
+            cwd,
+            model_id,
+            reasoning_effort,
+        )
+    }
 
+    fn register_child(
+        &self,
+        runtime_parent_session_id: String,
+        runtime_child_session_id: String,
+        title: Option<String>,
+        cwd: Option<PathBuf>,
+        model_id: Option<String>,
+        reasoning_effort: Option<String>,
+    ) -> Option<AiSession> {
+        if runtime_parent_session_id == runtime_child_session_id {
+            return None;
+        }
+        let mut state = self.session_state.lock().ok()?;
         let parent = state
             .sessions
             .values()
@@ -3796,10 +4065,27 @@ impl NativeAcpClient {
             })?
             .clone();
 
+        if let Some(existing) = state.sessions.values_mut().find(|managed| {
+            managed.session.session_id == runtime_child_session_id
+                || managed.session.runtime_session_id.as_deref()
+                    == Some(runtime_child_session_id.as_str())
+        }) {
+            if existing.session.parent_session_id.as_deref() != Some(&parent.session.session_id) {
+                return None;
+            }
+            existing.runtime_handle = parent.runtime_handle;
+            return Some(existing.session.clone());
+        }
+
         let mut session = parent.session.clone();
         session.session_id = runtime_child_session_id.clone();
         session.parent_session_id = Some(parent.session.session_id.clone());
         session.runtime_session_id = Some(runtime_child_session_id.clone());
+        session.subagent_state = None;
+        session.subagent_stop_reason = None;
+        session.subagent_background_count = None;
+        session.can_cancel_subagent = false;
+        session.closed_at = None;
         session.title = title;
         session.status = AiSessionStatus::Idle;
 
@@ -3825,7 +4111,9 @@ impl NativeAcpClient {
             }
         }
 
-        let register_cwd = cwd.or_else(|| parent.vault_root.clone());
+        let register_cwd = cwd
+            .or_else(|| self.tool_diffs.session_cwd(&parent.session.session_id))
+            .or_else(|| parent.vault_root.clone());
         state.sessions.insert(
             session.session_id.clone(),
             ManagedAiSession {
@@ -4023,6 +4311,14 @@ impl NativeAcpClient {
         &self,
         args: RequestPermissionRequest,
     ) -> agent_client_protocol::Result<RequestPermissionResponse> {
+        if self
+            .suppress_replayed_session_events
+            .load(Ordering::Relaxed)
+        {
+            return Ok(RequestPermissionResponse::new(
+                RequestPermissionOutcome::Cancelled,
+            ));
+        }
         let runtime_session_id = args.session_id.0.to_string();
         let session_id =
             self.resolve_app_session_id(&runtime_session_id, args.tool_call.meta.as_ref());
@@ -4120,6 +4416,12 @@ impl NativeAcpClient {
         &self,
         request: CreateElicitationRequest,
     ) -> agent_client_protocol::Result<CreateElicitationResponse> {
+        if self
+            .suppress_replayed_session_events
+            .load(Ordering::Relaxed)
+        {
+            return Ok(CreateElicitationResponse::new(ElicitationAction::Cancel));
+        }
         match request.mode {
             ElicitationMode::Form(form) => {
                 let ElicitationScope::Session(scope) = form.scope else {
@@ -4270,6 +4572,73 @@ impl NativeAcpClient {
         Ok(())
     }
 
+    fn directed_message(
+        &self,
+        session_id: &str,
+        message: agent_client_protocol::v1::schema::SessionMessage,
+    ) {
+        let sender = message.sender_session_id.as_opt_ref().flatten();
+        let recipient = message.recipient_session_id.as_opt_ref().flatten();
+        if sender.is_none() && recipient.is_none() && message.content.as_opt_ref().is_none() {
+            // A link to the other transcript may arrive after the message.
+            return;
+        }
+        let text = message
+            .content
+            .as_opt_ref()
+            .flatten()
+            .into_iter()
+            .flatten()
+            .filter_map(|block| match block {
+                ContentBlock::Text(value) => Some(value.text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let key = (session_id.to_owned(), message.message_id.0.to_string());
+        if !self
+            .directed_messages
+            .lock()
+            .is_ok_and(|mut seen| seen.insert(key))
+        {
+            return;
+        }
+        let outgoing = sender.is_some_and(|id| id.0.as_ref() == session_id)
+            || (sender.is_none() && recipient.is_some_and(|id| id.0.as_ref() != session_id));
+        let other = if outgoing { recipient } else { sender };
+        let peer = other
+            .and_then(|id| {
+                self.session_state
+                    .lock()
+                    .ok()?
+                    .sessions
+                    .get(id.0.as_ref())?
+                    .session
+                    .title
+                    .clone()
+            })
+            .unwrap_or_else(|| "agent".into());
+        let role = if outgoing {
+            MessageRole::Assistant
+        } else {
+            MessageRole::User
+        };
+        self.end_text_streams_before_activity(session_id);
+        let message_id = self.begin_text_message(session_id, role);
+        self.emit(
+            AI_MESSAGE_DELTA_EVENT,
+            AiMessageDeltaPayload {
+                session_id: session_id.into(),
+                message_id,
+                delta: format!("{} {peer}\n{text}", if outgoing { "→" } else { "←" })
+                    .trim_end()
+                    .to_string(),
+                role: role.as_str().into(),
+            },
+        );
+        self.end_text_message(session_id, role, false);
+    }
+
     async fn session_notification(
         &self,
         args: SessionNotification,
@@ -4287,6 +4656,10 @@ impl NativeAcpClient {
             return Ok(());
         }
         match args.update {
+            SessionUpdate::SubagentUpdate(update) => {
+                self.child_update(&session_id, codex_v2::decode(json!(update))?);
+            }
+            SessionUpdate::SessionMessage(message) => self.directed_message(&session_id, message),
             SessionUpdate::UserMessageChunk(ContentChunk {
                 content: ContentBlock::Text(text),
                 ..
@@ -4494,19 +4867,29 @@ fn remember_prompt_capabilities(
     }
 }
 
+/// Never resolves for a session that got to be registered.
+async fn session_start_discarded(mut discarded: tokio::sync::watch::Receiver<bool>) {
+    if discarded.wait_for(|discarded| *discarded).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
 fn start_acp_session(
     spec: AcpProcessSpec,
     start_mode: AcpSessionStartMode,
     context: AcpActorContext,
+    start: &SessionStart,
 ) -> Result<CreatedAcpSession, AcpSessionStartError> {
     validate_acp_process_spec(&spec).map_err(AcpSessionStartError::Other)?;
     let (command_tx, command_rx) = tokio::sync::mpsc::unbounded_channel::<AcpCommand>();
     let (created_tx, created_rx) = mpsc::channel();
     let handle = AcpSessionHandle {
         process_id: ACP_PROCESS_COUNTER.fetch_add(1, Ordering::Relaxed),
+        protocol: spec.protocol,
         command_tx: command_tx.clone(),
         prompt_capabilities: Arc::clone(&context.prompt_capabilities),
     };
+    let discarded = start.discarded.subscribe();
     thread::spawn(move || {
         let runtime = match Builder::new_current_thread().enable_all().build() {
             Ok(runtime) => runtime,
@@ -4518,17 +4901,25 @@ fn start_acp_session(
             }
         };
         runtime.block_on(async move {
-            run_acp_actor(spec, start_mode, context, command_rx, created_tx).await;
+            tokio::select! {
+                _ = run_acp_actor(spec, start_mode, context, command_rx, created_tx) => {}
+                // Dropping the actor kills its process.
+                _ = session_start_discarded(discarded) => {}
+            }
         });
     });
     let session = created_rx
         .recv_timeout(ACP_SESSION_START_TIMEOUT)
         .map_err(|error| {
             AcpSessionStartError::Other(match error {
-                mpsc::RecvTimeoutError::Timeout => format!(
-                    "Timed out waiting for the AI runtime to create a session after {} seconds.",
-                    ACP_SESSION_START_TIMEOUT.as_secs()
-                ),
+                _ if start.is_discarded() => DISCARDED_START_MESSAGE.to_string(),
+                mpsc::RecvTimeoutError::Timeout => {
+                    start.discard();
+                    format!(
+                        "Timed out waiting for the AI runtime to create a session after {} seconds.",
+                        ACP_SESSION_START_TIMEOUT.as_secs()
+                    )
+                }
                 mpsc::RecvTimeoutError::Disconnected => {
                     "AI runtime session startup disconnected before responding.".to_string()
                 }
@@ -4614,11 +5005,32 @@ async fn send_acp_authenticate_request(
     Ok(())
 }
 
+// Keep persisted method names stable and accept custom adapters with the legacy IDs.
+fn codex_auth_id<'a>(method: &'a str, response: &InitializeResponse) -> &'a str {
+    let upstream = match method {
+        "chatgpt" => "chat-gpt",
+        "codex-api-key" | "openai-api-key" => "api-key",
+        _ => return method,
+    };
+    if acp_initialize_response_has_auth_method(response, upstream) {
+        upstream
+    } else {
+        method
+    }
+}
+
 async fn run_acp_auth_handshake(
     connection: &ConnectionTo<Agent>,
     spec: &AcpProcessSpec,
     initialize_response: &InitializeResponse,
 ) -> Result<(), agent_client_protocol::Error> {
+    if spec.runtime_id == CODEX_RUNTIME_ID {
+        if let Some(method @ ("openai-api-key" | "codex-api-key")) = spec.auth_method.as_deref() {
+            if codex_auth_id(method, initialize_response) == "api-key" {
+                return send_acp_authenticate_request(connection, "api-key", None).await;
+            }
+        }
+    }
     let Some(request) = validate_acp_auth_handshake_request(spec, initialize_response)
         .map_err(|message| agent_client_protocol::Error::internal_error().data(message))?
     else {
@@ -4692,6 +5104,28 @@ fn apply_acp_process_environment(command: &mut Command, spec: &AcpProcessSpec) {
     for (key, value) in &spec.env {
         command.env(key, value);
     }
+    if spec.runtime_id == CODEX_RUNTIME_ID {
+        if spec.protocol == AcpProtocol::V2 {
+            // The upstream protocol trace includes login request payloads.
+            command
+                .env_remove("APP_SERVER_LOGS")
+                .env_remove("DEFAULT_AUTH_REQUEST");
+        }
+        match spec.auth_method.as_deref() {
+            Some("openai-api-key") => {
+                command.env_remove("CODEX_API_KEY");
+            }
+            Some("codex-api-key") => {
+                command.env_remove("OPENAI_API_KEY");
+            }
+            Some("chatgpt") => {
+                command
+                    .env_remove("CODEX_API_KEY")
+                    .env_remove("OPENAI_API_KEY");
+            }
+            _ => {}
+        }
+    }
     if !matches!(
         &spec.claude_provider_routing,
         ClaudeProviderProcessRouting::Inherit
@@ -4731,14 +5165,14 @@ async fn run_acp_auth_inner(
     let transport = ByteStreams::new(stdin.compat_write(), stdout.compat());
 
     let result = Client
-        .builder()
+        .v1()
         .name("neverwrite")
         .connect_with(transport, async move |connection: ConnectionTo<Agent>| {
             let auth_result = tokio::select! {
                 response = async {
-                    connection
+                    let initialized = connection
                         .send_request(
-                            InitializeRequest::new(ProtocolVersion::LATEST)
+                            InitializeRequest::new(ProtocolVersion::V1)
                                 .client_capabilities(neverwrite_acp_client_capabilities(
                                     &spec.runtime_id,
                                 ))
@@ -4751,7 +5185,10 @@ async fn run_acp_auth_inner(
                         .await?;
                     match auth_command {
                         AcpAuthCommand::Authenticate(method_id) => {
-                            send_acp_authenticate_request(&connection, method_id, None).await?;
+                            let method = if spec.runtime_id == CODEX_RUNTIME_ID {
+                                codex_auth_id(&method_id, &initialized)
+                            } else { &method_id };
+                            send_acp_authenticate_request(&connection, method, None).await?;
                         }
                         AcpAuthCommand::Logout => {
                             connection
@@ -4934,6 +5371,20 @@ async fn run_acp_actor_inner(
     command.stderr(std::process::Stdio::piped());
     command.kill_on_drop(true);
     apply_acp_process_environment(&mut command, &spec);
+    if spec.protocol == AcpProtocol::V2
+        && matches!(
+            spec.auth_method.as_deref(),
+            Some("openai-api-key" | "codex-api-key")
+        )
+    {
+        crate::codex_launch::configure(
+            &mut command,
+            &spec.program,
+            Path::new(&spec.args[0]),
+            spec.env.get("CODEX_PATH").map(String::as_str),
+        )
+        .map_err(|error| error.to_string())?;
+    }
     #[cfg(unix)]
     {
         command.process_group(0);
@@ -4971,6 +5422,8 @@ async fn run_acp_actor_inner(
         user_input_waiters: Arc::clone(&context.elicitations.user_input_waiters),
         url_elicitation_waiters: Arc::clone(&context.elicitations.url_elicitation_waiters),
         completed_url_elicitations: Arc::clone(&context.elicitations.completed_url_elicitations),
+        directed_messages: Default::default(),
+        turns: Default::default(),
         suppressed_status_tool_calls: Arc::new(Mutex::new(HashSet::new())),
         tool_diffs: context.shared.tool_diffs.clone(),
         agent_writes: context.shared.agent_writes.clone(),
@@ -4991,8 +5444,24 @@ async fn run_acp_actor_inner(
     let client_for_shutdown = client.clone();
     let created_tx_for_capability_error = created_tx.clone();
 
-    let result = Client
-        .builder()
+    // Custom executables can still implement the original v1 protocol.
+    let result = if spec.protocol == AcpProtocol::V2 {
+        codex_v2::run(
+            transport,
+            spec,
+            start_mode,
+            client,
+            command_rx,
+            created_tx,
+            prompt_capabilities,
+            session_created_for_connection,
+            connected_session_id_for_connection,
+            child,
+        )
+        .await
+    } else {
+        Client
+        .v1()
         .name("neverwrite")
         .on_receive_request(
             {
@@ -5052,7 +5521,7 @@ async fn run_acp_actor_inner(
                 response = async {
                     let initialize_response = connection
                         .send_request(
-                            InitializeRequest::new(ProtocolVersion::LATEST)
+                            InitializeRequest::new(ProtocolVersion::V1)
                                 .client_capabilities(neverwrite_acp_client_capabilities(
                                     &spec.runtime_id,
                                 ))
@@ -5177,7 +5646,8 @@ async fn run_acp_actor_inner(
                 }
             }
         })
-        .await;
+        .await
+    };
 
     client_for_shutdown.cancel_all_user_input_waiters();
 
@@ -5345,6 +5815,7 @@ async fn start_acp_runtime_session(
         None
     };
     match start_mode {
+        AcpSessionStartMode::Fork { .. } => Err(agent_client_protocol::Error::method_not_found()),
         AcpSessionStartMode::New {
             additional_directories,
         } => {
@@ -5638,6 +6109,8 @@ async fn handle_acp_command(
             let result = resolve_permission_waiter(permission_waiters, &request_id, option_id);
             let _ = response_tx.send(result);
         }
+        // Only the Codex v2 actor holds updates back until registration.
+        AcpCommand::Registered => {}
         AcpCommand::Shutdown { response_tx } => {
             let _ = response_tx.send(Err(
                 "ACP shutdown must be handled by the runtime actor.".to_string()
@@ -5694,6 +6167,10 @@ fn session_from_acp_response(
         parent_session_id: None,
         runtime_session_id: None,
         closed_at: None,
+        subagent_state: None,
+        subagent_stop_reason: None,
+        subagent_background_count: None,
+        can_cancel_subagent: false,
         title: None,
         runtime_id: runtime_id.to_string(),
         runtime_display_name: None,
@@ -7370,6 +7847,10 @@ fn new_session_with_id(runtime_id: &str, session_id: String) -> Result<AiSession
         parent_session_id: None,
         runtime_session_id: None,
         closed_at: None,
+        subagent_state: None,
+        subagent_stop_reason: None,
+        subagent_background_count: None,
+        can_cancel_subagent: false,
         title: None,
         runtime_id: runtime_id.to_string(),
         runtime_display_name: None,
@@ -7539,6 +8020,7 @@ fn custom_acp_process_spec(launch: CustomAcpLaunchSnapshot, cwd: PathBuf) -> Acp
     AcpProcessSpec {
         program: launch.program.clone(),
         args: launch.args.clone(),
+        protocol: AcpProtocol::V1,
         cwd,
         env: launch.env.clone().into_iter().collect(),
         runtime_id: launch.runtime_id.clone(),
@@ -7611,6 +8093,7 @@ fn acp_process_spec(
     Ok(AcpProcessSpec {
         program,
         args: resolved.args,
+        protocol: resolved.protocol,
         cwd,
         env,
         runtime_id: runtime_id.to_string(),
@@ -7672,6 +8155,7 @@ fn grok_acp_auth_meta() -> Meta {
 struct ResolvedAcpCommand {
     program: Option<PathBuf>,
     args: Vec<String>,
+    protocol: AcpProtocol,
     display: Option<String>,
     source: AiRuntimeBinarySource,
 }
@@ -7701,14 +8185,16 @@ fn resolve_base_acp_command(runtime_id: &str, setup: &RuntimeSetupState) -> Reso
     }
 
     if runtime_id == CODEX_RUNTIME_ID {
-        let vendor = codex_vendor_binary_path();
-        if vendor.is_file() {
-            return ResolvedAcpCommand {
-                display: Some(vendor.display().to_string()),
-                program: Some(vendor),
-                args: Vec::new(),
-                source: AiRuntimeBinarySource::Vendor,
-            };
+        if let Some(entry) = claude_dependency_target(std::env::consts::OS, std::env::consts::ARCH)
+            .map(|target| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../.cache/codex-runtime")
+                    .join(target)
+                    .join("dist/index.js")
+            })
+            .filter(|entry| entry.is_file())
+        {
+            return codex_node_command(PathBuf::from("node"), entry, AiRuntimeBinarySource::Vendor);
         }
     }
 
@@ -7721,6 +8207,7 @@ fn resolve_base_acp_command(runtime_id: &str, setup: &RuntimeSetupState) -> Reso
                 program: Some(PathBuf::from("node")),
                 args: vec![entry.display().to_string()],
                 // Keep the serialized local-runtime source compatible with saved UI state.
+                protocol: AcpProtocol::V1,
                 source: AiRuntimeBinarySource::Vendor,
             };
         }
@@ -7734,6 +8221,7 @@ fn resolve_base_acp_command(runtime_id: &str, setup: &RuntimeSetupState) -> Reso
                 display: Some(entry.display().to_string()),
                 program: Some(PathBuf::from("node")),
                 args: vec![entry.display().to_string()],
+                protocol: AcpProtocol::V1,
                 source: AiRuntimeBinarySource::Vendor,
             };
         }
@@ -7744,6 +8232,7 @@ fn resolve_base_acp_command(runtime_id: &str, setup: &RuntimeSetupState) -> Reso
             display: Some(path.display().to_string()),
             program: Some(path),
             args: Vec::new(),
+            protocol: AcpProtocol::V1,
             source: AiRuntimeBinarySource::Env,
         };
     }
@@ -7753,6 +8242,7 @@ fn resolve_base_acp_command(runtime_id: &str, setup: &RuntimeSetupState) -> Reso
             display: Some(path.display().to_string()),
             program: Some(path),
             args: Vec::new(),
+            protocol: AcpProtocol::V1,
             source: AiRuntimeBinarySource::Env,
         };
     }
@@ -7764,7 +8254,22 @@ fn resolve_base_acp_command(runtime_id: &str, setup: &RuntimeSetupState) -> Reso
             .custom_binary_path
             .clone()
             .or_else(|| Some(default_executable_name(runtime_id).to_string())),
+        protocol: AcpProtocol::V1,
         source: AiRuntimeBinarySource::Missing,
+    }
+}
+
+fn codex_node_command(
+    node: PathBuf,
+    entry: PathBuf,
+    source: AiRuntimeBinarySource,
+) -> ResolvedAcpCommand {
+    ResolvedAcpCommand {
+        display: Some(entry.display().to_string()),
+        program: Some(node),
+        args: vec![entry.display().to_string()],
+        protocol: AcpProtocol::V2,
+        source,
     }
 }
 
@@ -7772,15 +8277,18 @@ fn resolve_packaged_acp_command(runtime_id: &str) -> Option<ResolvedAcpCommand> 
     let resource_dir = acp_resource_dir()?;
     match runtime_id {
         CODEX_RUNTIME_ID => {
-            let binary = resource_dir
-                .join("binaries")
-                .join(runtime_binary_name("codex-acp"));
-            binary.is_file().then(|| ResolvedAcpCommand {
-                display: Some(binary.display().to_string()),
-                program: Some(binary),
-                args: Vec::new(),
-                source: AiRuntimeBinarySource::Bundled,
-            })
+            let entry = resource_dir.join("embedded/codex-acp/dist/index.js");
+            let node = resource_dir
+                .join("embedded/node/bin")
+                .join(runtime_binary_name("node"));
+            if entry.is_file() && node.is_file() {
+                return Some(codex_node_command(
+                    node,
+                    entry,
+                    AiRuntimeBinarySource::Bundled,
+                ));
+            }
+            None
         }
         CLAUDE_RUNTIME_ID => {
             let node = resource_dir
@@ -7798,6 +8306,7 @@ fn resolve_packaged_acp_command(runtime_id: &str) -> Option<ResolvedAcpCommand> 
                     display: Some(entry.display().to_string()),
                     program: Some(node),
                     args: vec![entry.display().to_string()],
+                    protocol: AcpProtocol::V1,
                     source: AiRuntimeBinarySource::Bundled,
                 });
             }
@@ -7809,6 +8318,7 @@ fn resolve_packaged_acp_command(runtime_id: &str) -> Option<ResolvedAcpCommand> 
                 display: Some(binary.display().to_string()),
                 program: Some(binary),
                 args: Vec::new(),
+                protocol: AcpProtocol::V1,
                 source: AiRuntimeBinarySource::Bundled,
             })
         }
@@ -7828,6 +8338,7 @@ fn resolve_packaged_acp_command(runtime_id: &str) -> Option<ResolvedAcpCommand> 
                     display: Some(entry.display().to_string()),
                     program: Some(node),
                     args: vec![entry.display().to_string()],
+                    protocol: AcpProtocol::V1,
                     source: AiRuntimeBinarySource::Bundled,
                 },
             )
@@ -8076,6 +8587,7 @@ fn resolve_command_candidate(raw: &str, source: AiRuntimeBinarySource) -> Resolv
             program: None,
             args: Vec::new(),
             display: None,
+            protocol: AcpProtocol::V1,
             source,
         };
     }
@@ -8087,6 +8599,7 @@ fn resolve_command_candidate(raw: &str, source: AiRuntimeBinarySource) -> Resolv
             program,
             args: Vec::new(),
             display: Some(path.display().to_string()),
+            protocol: AcpProtocol::V1,
             source,
         };
     }
@@ -8095,6 +8608,7 @@ fn resolve_command_candidate(raw: &str, source: AiRuntimeBinarySource) -> Resolv
             program: Some(path.clone()),
             args: Vec::new(),
             display: Some(path.display().to_string()),
+            protocol: AcpProtocol::V1,
             source,
         };
     }
@@ -8102,6 +8616,7 @@ fn resolve_command_candidate(raw: &str, source: AiRuntimeBinarySource) -> Resolv
         program: None,
         args: Vec::new(),
         display: Some(trimmed.to_string()),
+        protocol: AcpProtocol::V1,
         source,
     }
 }
@@ -8912,17 +9427,6 @@ fn runtime_name(runtime_id: &str) -> &str {
         .definition(runtime_id)
         .map(|definition| definition.name())
         .unwrap_or("AI")
-}
-
-fn codex_vendor_binary_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../vendor/codex-acp/target")
-        .join(if cfg!(debug_assertions) {
-            "debug"
-        } else {
-            "release"
-        })
-        .join(runtime_binary_name("codex-acp"))
 }
 
 fn claude_dependency_target(os: &str, arch: &str) -> Option<&'static str> {
@@ -10606,6 +11110,7 @@ fn mark_runtime_auth_verified(
     runtime_id: &str,
     method_id: &str,
 ) {
+    let _updating = setup_store.map(RuntimeSetupStore::begin_update);
     let setup_to_save = session_state.lock().ok().map(|mut state| {
         let setup = state.setup.entry(runtime_id.to_string()).or_default();
         setup.auth_method = Some(method_id.to_string());
@@ -10686,7 +11191,7 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::schema::v1::{
+    use agent_client_protocol::v1::schema::{
         AgentCapabilities, AuthMethod, AuthMethodAgent, AvailableCommandInput,
         AvailableCommandsUpdate, BooleanPropertySchema, CompleteElicitationNotification,
         ConfigOptionUpdate, Content, ElicitationFormMode, ElicitationSchema,
@@ -10750,6 +11255,8 @@ mod tests {
             user_input_waiters: Arc::new(Mutex::new(HashMap::new())),
             url_elicitation_waiters: Arc::new(Mutex::new(HashMap::new())),
             completed_url_elicitations: Arc::new(Mutex::new(VecDeque::new())),
+            directed_messages: Default::default(),
+            turns: Default::default(),
             suppressed_status_tool_calls: Arc::new(Mutex::new(HashSet::new())),
             tool_diffs: ToolDiffState::default(),
             agent_writes: AgentWriteTracker::default(),
@@ -11112,16 +11619,16 @@ mod tests {
 
     #[test]
     fn custom_continuation_prefers_resume_then_load_then_new_session_only() {
-        let resume = InitializeResponse::new(ProtocolVersion::LATEST).agent_capabilities(
+        let resume = InitializeResponse::new(ProtocolVersion::V1).agent_capabilities(
             AgentCapabilities::new()
                 .load_session(true)
                 .session_capabilities(
                     SessionCapabilities::new().resume(SessionResumeCapabilities::new()),
                 ),
         );
-        let load = InitializeResponse::new(ProtocolVersion::LATEST)
+        let load = InitializeResponse::new(ProtocolVersion::V1)
             .agent_capabilities(AgentCapabilities::new().load_session(true));
-        let new_only = InitializeResponse::new(ProtocolVersion::LATEST);
+        let new_only = InitializeResponse::new(ProtocolVersion::V1);
 
         assert_eq!(
             custom_continuation_strategy(&resume),
@@ -11139,7 +11646,7 @@ mod tests {
 
     #[test]
     fn custom_continuation_revalidates_the_persisted_capability() {
-        let load_only = InitializeResponse::new(ProtocolVersion::LATEST)
+        let load_only = InitializeResponse::new(ProtocolVersion::V1)
             .agent_capabilities(AgentCapabilities::new().load_session(true));
         let resume_mode = AcpSessionStartMode::Resume {
             session_id: "runtime-session".to_string(),
@@ -11693,7 +12200,9 @@ mod tests {
                         "additional_roots": null
                     }
                 }),
-                Some(temp.path().to_path_buf()),
+                native_ai
+                    .begin_session_start(Some(temp.path().to_path_buf()))
+                    .unwrap(),
             )
             .unwrap_err();
         assert!(session_error.contains("executable was not found"));
@@ -11729,11 +12238,13 @@ mod tests {
         let (second_tx, mut second_rx) = tokio::sync::mpsc::unbounded_channel();
         let first_handle = AcpSessionHandle {
             process_id: 41,
+            protocol: AcpProtocol::V1,
             command_tx: first_tx,
             prompt_capabilities: Arc::new(Mutex::new(AcpPromptCapabilities::default())),
         };
         let second_handle = AcpSessionHandle {
             process_id: 42,
+            protocol: AcpProtocol::V1,
             command_tx: second_tx,
             prompt_capabilities: Arc::new(Mutex::new(AcpPromptCapabilities::default())),
         };
@@ -11776,11 +12287,52 @@ mod tests {
             .unwrap();
         second_shutdown.join().unwrap();
         native_ai
-            .delete_runtime_sessions_for_vault(Some(vault_root))
+            .remove_runtime_sessions_for_vault(Some(vault_root))
+            .unwrap()
+            .finish()
             .unwrap();
 
         first_shutdown.join().unwrap();
         assert!(native_ai.inner.lock().unwrap().sessions.is_empty());
+    }
+
+    #[test]
+    fn closing_a_vault_discards_its_sessions_that_are_still_starting() {
+        let (tx, rx) = mpsc::channel();
+        let ai = NativeAi::new(tx);
+        let (closed, open) = (PathBuf::from("/closed"), PathBuf::from("/open"));
+        let discarded = ai.begin_session_start(Some(closed.clone())).unwrap();
+        let kept = ai.begin_session_start(Some(open)).unwrap();
+        ai.remove_runtime_sessions_for_vault(Some(closed.clone()))
+            .unwrap()
+            .finish()
+            .unwrap();
+        let reopened = ai.begin_session_start(Some(closed)).unwrap();
+
+        let (command_tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let handle = AcpSessionHandle {
+            process_id: 1,
+            protocol: AcpProtocol::V2,
+            command_tx,
+            prompt_capabilities: Default::default(),
+        };
+        let stopped = thread::spawn(move || match commands.blocking_recv() {
+            Some(AcpCommand::Shutdown { response_tx }) => response_tx.send(Ok(())).unwrap(),
+            _ => panic!("expected the discarded runtime to be stopped"),
+        });
+        let register = |id: &str, start, handle| {
+            let mut session = new_session_with_id(CODEX_RUNTIME_ID, id.into()).unwrap();
+            ai.register_session(start, &mut session, vec![], handle)
+        };
+        assert!(register("discarded", discarded, Some(handle)).is_err());
+        stopped.join().unwrap();
+        assert!(rx.try_recv().is_err());
+        register("kept", kept, None).unwrap();
+        register("reopened", reopened, None).unwrap();
+        let state = ai.inner.lock().unwrap();
+        assert_eq!(state.sessions.len(), 2);
+        assert!(!state.sessions.contains_key("discarded"));
+        assert!(state.starting.is_empty());
     }
 
     #[test]
@@ -11793,6 +12345,7 @@ mod tests {
         let (command_tx, mut command_rx) = tokio::sync::mpsc::unbounded_channel();
         let handle = AcpSessionHandle {
             process_id: 91,
+            protocol: AcpProtocol::V1,
             command_tx,
             prompt_capabilities: Arc::new(Mutex::new(AcpPromptCapabilities::default())),
         };
@@ -11838,6 +12391,7 @@ mod tests {
         drop(command_rx);
         let handle = AcpSessionHandle {
             process_id: 73,
+            protocol: AcpProtocol::V1,
             command_tx,
             prompt_capabilities: Arc::new(Mutex::new(AcpPromptCapabilities::default())),
         };
@@ -11895,6 +12449,7 @@ mod tests {
         drop(command_rx);
         let handle = AcpSessionHandle {
             process_id: 1,
+            protocol: AcpProtocol::V1,
             command_tx,
             prompt_capabilities: Arc::new(Mutex::new(AcpPromptCapabilities::default())),
         };
@@ -11910,6 +12465,7 @@ mod tests {
         let (command_tx, mut command_rx) = tokio::sync::mpsc::unbounded_channel();
         let handle = AcpSessionHandle {
             process_id: 1,
+            protocol: AcpProtocol::V1,
             command_tx,
             prompt_capabilities: Arc::new(Mutex::new(AcpPromptCapabilities::default())),
         };
@@ -12437,7 +12993,7 @@ mod tests {
                 "runtime_id": CLAUDE_RUNTIME_ID,
                 "session_id": "session-1",
             }),
-            None,
+            native_ai.begin_session_start(None).unwrap(),
         );
 
         assert!(result
@@ -12620,6 +13176,351 @@ mod tests {
             child.session.runtime_session_id.as_deref(),
             Some(CHILD_RUNTIME_SESSION_ID)
         );
+    }
+
+    #[test]
+    fn codex_maps_saved_login_methods_only_when_advertised() {
+        let legacy = InitializeResponse::new(ProtocolVersion::V1);
+        assert_eq!(codex_auth_id("chatgpt", &legacy), "chatgpt");
+        let upstream = legacy.auth_methods(
+            serde_json::from_value(
+                json!([{"id":"chat-gpt","name":"ChatGPT"},{"id":"api-key","name":"Key"}]),
+            )
+            .unwrap(),
+        );
+        assert_eq!(codex_auth_id("chatgpt", &upstream), "chat-gpt");
+        for key in ["openai-api-key", "codex-api-key"] {
+            assert_eq!(codex_auth_id(key, &upstream), "api-key");
+        }
+    }
+
+    #[test]
+    fn v2_tool_summary_uses_authoritative_output_in_the_correct_session() {
+        let (tx, _rx) = mpsc::channel();
+        let client = test_client(tx);
+        let updates = codex_v2::Updates::default();
+        let notify = |id: &str, update: Value| {
+            let n = serde_json::from_value(json!({"sessionId":id,"update":update})).unwrap();
+            run_client_future(updates.notify(&client, n)).unwrap();
+        };
+        for id in ["root", "child"] {
+            notify(
+                id,
+                json!({"sessionUpdate":"terminal_output_chunk","terminalId":"call",
+                "data":BASE64_STANDARD.encode("partial")}),
+            );
+        }
+        notify(
+            "child",
+            json!({"sessionUpdate":"terminal_update","terminalId":"call",
+            "output":{"data":BASE64_STANDARD.encode("complete")},"exitStatus":{"exitCode":0}}),
+        );
+        assert_eq!(client.terminal_summary("root", "call").unwrap(), "partial");
+        let summary = client.terminal_summary("child", "call").unwrap();
+        assert!(summary.starts_with("complete"));
+        assert!(!summary.contains("partial"));
+    }
+
+    #[test]
+    fn v2_children_keep_independent_foreground_work_background_and_message_views() {
+        let (tx, rx) = mpsc::channel();
+        let state = Arc::new(Mutex::new(NativeAiInner::default()));
+        insert_test_managed_session(&state, CODEX_RUNTIME_ID, "parent");
+        let client = test_client_with_state(tx, Arc::clone(&state));
+        let updates = codex_v2::Updates::default();
+        let notify = |id: &str, update: Value| {
+            let n = serde_json::from_value(json!({"sessionId":id,"update":update})).unwrap();
+            run_client_future(updates.notify(&client, n)).unwrap();
+        };
+        for (parent, child) in [("parent", "left"), ("parent", "right"), ("left", "leaf")] {
+            notify(
+                parent,
+                json!({"sessionUpdate":"subagent_update","sessionId":child,
+                "title":"Shared title","state":{"state":"running"},"capabilities":{"cancel":{}}}),
+            );
+        }
+        for id in ["left", "right", "left", "right"] {
+            notify(
+                id,
+                json!({"sessionUpdate":"session_message","messageId":"shared",
+                "senderSessionId":"left","recipientSessionId":"right"}),
+            );
+        }
+        notify(
+            "parent",
+            json!({"sessionUpdate":"subagent_update","sessionId":"left",
+            "state":{"state":"idle","stopReason":"end_turn","background":[{"type":"subagent","sessionId":"leaf"}]}}),
+        );
+        let snapshot = |id: &str| state.lock().unwrap().sessions[id].session.clone();
+        assert_eq!(snapshot("left").subagent_background_count, Some(1));
+        assert_eq!(
+            snapshot("left").subagent_stop_reason.as_deref(),
+            Some("end_turn")
+        );
+        assert_eq!(snapshot("left").status, AiSessionStatus::Idle);
+        assert_eq!(snapshot("leaf").parent_session_id.as_deref(), Some("left"));
+        assert_eq!(snapshot("leaf").status, AiSessionStatus::Streaming);
+        assert_eq!(snapshot("right").status, AiSessionStatus::Streaming);
+        notify(
+            "left",
+            json!({"sessionUpdate":"state_update","state":"running","background":[]}),
+        );
+        assert_eq!(snapshot("left").subagent_background_count, Some(0));
+        assert_eq!(snapshot("left").status, AiSessionStatus::Streaming);
+        assert!(snapshot("left").can_cancel_subagent);
+        notify(
+            "parent",
+            json!({"sessionUpdate":"subagent_update","sessionId":"left","state":{"state":"unknown"},"capabilities":null}),
+        );
+        assert!(!snapshot("left").can_cancel_subagent);
+        assert!(snapshot("left").closed_at.is_none());
+        assert_eq!(rx.try_iter().filter(|e| matches!(e, RpcOutput::Event{event_name,..} if event_name==AI_MESSAGE_DELTA_EVENT)).count(),2);
+    }
+
+    fn v2_notify(updates: &codex_v2::Updates, client: &NativeAcpClient, id: &str, update: Value) {
+        let notification = serde_json::from_value(json!({"sessionId":id,"update":update})).unwrap();
+        run_client_future(updates.notify(client, notification)).unwrap();
+    }
+
+    fn event_names(rx: &mpsc::Receiver<RpcOutput>) -> Vec<(String, Value)> {
+        rx.try_iter()
+            .filter_map(|output| match output {
+                RpcOutput::Event {
+                    event_name,
+                    payload,
+                } => Some((event_name, payload)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn completed_turns(events: &[(String, Value)]) -> usize {
+        events
+            .iter()
+            .filter(|(name, payload)| {
+                name == AI_MESSAGE_COMPLETED_EVENT && payload["turn_complete"] == true
+            })
+            .count()
+    }
+
+    fn v2_text(text: &str) -> Value {
+        json!({"sessionUpdate":"agent_message_chunk","messageId":"m",
+            "content":{"type":"text","text":text}})
+    }
+
+    #[test]
+    fn v2_turns_started_by_codex_open_and_close_like_prompted_ones() {
+        let (tx, rx) = mpsc::channel();
+        let state = Arc::new(Mutex::new(NativeAiInner::default()));
+        insert_test_managed_session(&state, CODEX_RUNTIME_ID, "root");
+        let client = test_client_with_state(tx, Arc::clone(&state));
+        let updates = codex_v2::Updates::default();
+        let status = || {
+            state.lock().unwrap().sessions["root"]
+                .session
+                .status
+                .clone()
+        };
+        let mut messages = HashSet::new();
+        // The adapter reports "unknown" when it loses the App Server.
+        for end in [
+            json!({"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}),
+            json!({"sessionUpdate":"state_update","state":"unknown"}),
+        ] {
+            let running = json!({"sessionUpdate":"state_update","state":"running"});
+            v2_notify(&updates, &client, "root", running);
+            assert_eq!(status(), AiSessionStatus::Streaming);
+            v2_notify(&updates, &client, "root", v2_text("goal progress"));
+            v2_notify(&updates, &client, "root", end);
+            assert_eq!(status(), AiSessionStatus::Idle);
+            let events = event_names(&rx);
+            assert_eq!(completed_turns(&events), 1);
+            for (name, payload) in events {
+                if name == AI_MESSAGE_DELTA_EVENT {
+                    messages.insert(payload["message_id"].to_string());
+                }
+            }
+        }
+        assert_eq!(messages.len(), 2);
+
+        let notice = json!({"sessionUpdate":"notice","title":"Heads up","severity":"info"});
+        v2_notify(&updates, &client, "root", notice);
+        let events = event_names(&rx);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, AI_STATUS_EVENT);
+        assert_eq!(events[0].1["title"], "Heads up");
+        assert_eq!(status(), AiSessionStatus::Idle);
+    }
+
+    #[test]
+    fn v2_background_snapshot_does_not_complete_a_prompt() {
+        let (tx, rx) = mpsc::channel();
+        let state = Arc::new(Mutex::new(NativeAiInner::default()));
+        insert_test_managed_session(&state, CODEX_RUNTIME_ID, "root");
+        let client = test_client_with_state(tx, Arc::clone(&state));
+        let updates = codex_v2::Updates::default();
+        let running = json!({"sessionUpdate":"state_update","state":"running"});
+        v2_notify(&updates, &client, "root", running);
+        // A prompt can take over a turn that Codex started on its own.
+        assert!(client.begin_prompted_turn("root").is_some());
+        assert!(client.begin_prompted_turn("root").is_none());
+        let snapshot = json!({"sessionUpdate":"state_update","state":"idle","background":[]});
+        v2_notify(&updates, &client, "root", snapshot);
+        v2_notify(&updates, &client, "root", v2_text("answer"));
+        assert_eq!(completed_turns(&event_names(&rx)), 0);
+        v2_notify(
+            &updates,
+            &client,
+            "root",
+            json!({"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}),
+        );
+        assert_eq!(completed_turns(&event_names(&rx)), 1);
+    }
+
+    #[test]
+    fn v2_updates_wait_until_the_session_is_registered() {
+        let (tx, rx) = mpsc::channel();
+        let state = Arc::new(Mutex::new(NativeAiInner::default()));
+        let client = test_client_with_state(tx, Arc::clone(&state));
+        let mut updates = codex_v2::Updates::default();
+        updates.held = tokio::sync::Mutex::new(Some(Vec::new()));
+        for activity in ["running", "idle"] {
+            v2_notify(
+                &updates,
+                &client,
+                "root",
+                json!({"sessionUpdate":"subagent_update","sessionId":activity,
+                    "state":{"state":activity},"capabilities":{"cancel":{}}}),
+            );
+        }
+        assert!(event_names(&rx).is_empty());
+        insert_test_managed_session(&state, CODEX_RUNTIME_ID, "root");
+        run_client_future(updates.session_registered(&client));
+        let state = state.lock().unwrap();
+        for child in ["running", "idle"] {
+            let session = &state.sessions[child].session;
+            assert_eq!(session.parent_session_id.as_deref(), Some("root"));
+            assert_eq!(session.subagent_state.as_deref(), Some(child));
+            assert!(session.can_cancel_subagent);
+        }
+    }
+
+    #[test]
+    fn v2_child_failure_is_reported_once_and_cleared_by_new_work() {
+        let (tx, rx) = mpsc::channel();
+        let state = Arc::new(Mutex::new(NativeAiInner::default()));
+        insert_test_managed_session(&state, CODEX_RUNTIME_ID, "root");
+        let client = test_client_with_state(tx, Arc::clone(&state));
+        let updates = codex_v2::Updates::default();
+        let status = || state.lock().unwrap().sessions["kid"].session.status.clone();
+        let announce = |state: Value| {
+            let update = json!({"sessionUpdate":"subagent_update","sessionId":"kid","state":state});
+            v2_notify(&updates, &client, "root", update);
+        };
+        let failure = json!({"state":"idle","stopReason":"error",
+            "error":{"code":-32603,"message":"Model unavailable"}});
+        announce(json!({"state":"running"}));
+        announce(failure.clone());
+        // The child repeats the transition, and snapshots omit its reason.
+        let mut repeated = failure;
+        repeated["sessionUpdate"] = json!("state_update");
+        v2_notify(&updates, &client, "kid", repeated);
+        announce(json!({"state":"idle","background":[]}));
+        assert_eq!(status(), AiSessionStatus::Error);
+        let errors: Vec<_> = event_names(&rx)
+            .into_iter()
+            .filter(|(name, _)| name == AI_SESSION_ERROR_EVENT)
+            .collect();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].1["session_id"], "kid");
+        assert_eq!(errors[0].1["message"], "Model unavailable");
+        announce(json!({"state":"running"}));
+        assert_eq!(status(), AiSessionStatus::Streaming);
+        announce(json!({"state":"idle","stopReason":"end_turn"}));
+        assert_eq!(status(), AiSessionStatus::Idle);
+    }
+
+    #[test]
+    fn cancelling_codex_does_not_wait_before_other_requests_or_hide_the_next_turn() {
+        let (tx, _rx) = mpsc::channel();
+        let ai = NativeAi::new(tx);
+        insert_test_managed_session(&ai.inner, CODEX_RUNTIME_ID, "root");
+        let (command_tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let set_status = |status: AiSessionStatus| {
+            let mut state = ai.inner.lock().unwrap();
+            let managed = state.sessions.get_mut("root").unwrap();
+            managed.session.status = status;
+            managed.runtime_handle = Some(AcpSessionHandle {
+                process_id: 1,
+                protocol: AcpProtocol::V2,
+                command_tx: command_tx.clone(),
+                prompt_capabilities: Default::default(),
+            });
+        };
+        set_status(AiSessionStatus::Streaming);
+        let args = json!({"sessionId":"root"});
+        let cancellation = ai.start_cancel_turn(&args).unwrap();
+        assert!(cancellation.waits_for_turn());
+        // The runtime has not answered yet and the session is still available.
+        let Some(AcpCommand::Cancel { response_tx, .. }) = commands.blocking_recv() else {
+            panic!("expected a cancellation");
+        };
+        assert_eq!(ai.load_session(&args).unwrap()["status"], "streaming");
+        // Another turn begins before the waiting thread gets to run.
+        response_tx.send(Ok(())).unwrap();
+        assert_eq!(cancellation.finish().unwrap()["status"], "streaming");
+        assert_eq!(ai.load_session(&args).unwrap()["status"], "streaming");
+    }
+
+    #[test]
+    fn standard_child_can_be_reactivated_without_recreating_history() {
+        let (tx, rx) = mpsc::channel();
+        let state = Arc::new(Mutex::new(NativeAiInner::default()));
+        insert_test_managed_session(&state, CODEX_RUNTIME_ID, PARENT_RUNTIME_SESSION_ID);
+        let client = test_client_with_state(tx, Arc::clone(&state));
+        for activity in ["running", "idle", "running"] {
+            for update in [
+                json!({"sessionUpdate":"subagent_update","sessionId":"worker","title":"Tests","state":{"state":activity},"capabilities":{"cancel":{}}}),
+                json!({"sessionUpdate":"session_message","messageId":"1","senderSessionId":"worker","content":[{"type":"text","text":"ok"}]}),
+            ] {
+                let args = serde_json::from_value(
+                    json!({"sessionId":PARENT_RUNTIME_SESSION_ID,"update":update}),
+                )
+                .unwrap();
+                run_client_future(client.session_notification(args)).unwrap();
+            }
+            let snapshot = state.lock().unwrap();
+            assert_eq!(snapshot.sessions.len(), 2);
+            let child = &snapshot.sessions["worker"].session;
+            assert_eq!(child.subagent_state.as_deref(), Some(activity));
+            assert!(child.can_cancel_subagent);
+            assert!(child.closed_at.is_none());
+        }
+        assert_eq!(rx.try_iter().filter(|e| matches!(e, RpcOutput::Event{event_name,..} if event_name==AI_MESSAGE_DELTA_EVENT)).count(),1);
+    }
+
+    #[test]
+    fn codex_history_preserves_immediate_parent_across_repeated_announcements() {
+        let (tx, _rx) = mpsc::channel();
+        let state = Arc::new(Mutex::new(NativeAiInner::default()));
+        insert_test_managed_session(&state, CODEX_RUNTIME_ID, PARENT_RUNTIME_SESSION_ID);
+        let client = test_client_with_state(tx, Arc::clone(&state));
+        for _ in 0..2 {
+            for (parent, child) in [
+                (PARENT_RUNTIME_SESSION_ID, "backend"),
+                (PARENT_RUNTIME_SESSION_ID, "frontend"),
+                ("backend", "database"),
+            ] {
+                let mut meta = subagent_session_created_meta();
+                meta.insert(CODEX_ACP_PARENT_THREAD_ID_KEY.into(), json!(parent));
+                meta.insert(CODEX_ACP_CHILD_THREAD_ID_KEY.into(), json!(child));
+                let session = client
+                    .create_subagent_session_from_meta(child, Some(&meta))
+                    .unwrap();
+                assert_eq!(session.parent_session_id.as_deref(), Some(parent));
+            }
+        }
+        assert_eq!(state.lock().unwrap().sessions.len(), 4);
     }
 
     #[test]
@@ -13603,7 +14504,7 @@ mod tests {
                     "content": "continue",
                     "attachments": [],
                 }),
-                &crate::ai_history::AiHistoryStorageService::default(),
+                &Mutex::new(crate::ai_history::AiHistoryStorageService::default()),
             )
             .expect_err("closed child should reject direct prompts");
 
@@ -15192,7 +16093,7 @@ mod tests {
 
     #[test]
     fn grok_uses_shared_acp_v1_with_existing_capabilities() {
-        assert_eq!(ProtocolVersion::LATEST, ProtocolVersion::V1);
+        assert_eq!(ProtocolVersion::V1, ProtocolVersion::V1);
         let capabilities =
             serde_json::to_value(neverwrite_acp_client_capabilities(GROK_RUNTIME_ID))
                 .expect("client capabilities should serialize");
@@ -16605,7 +17506,12 @@ mod tests {
             end_line: None,
         }];
 
-        resolve_managed_attachment_inputs(&mut attachments, Some(vault.path()), &service).unwrap();
+        resolve_managed_attachment_inputs(
+            &mut attachments,
+            Some(vault.path()),
+            &Mutex::new(service),
+        )
+        .unwrap();
 
         assert_eq!(
             attachments[0].managed_bytes.as_deref(),
@@ -20030,7 +20936,7 @@ mod tests {
     #[test]
     fn acp_initialize_response_auth_method_validation_matches_acp_ids() {
         let response =
-            InitializeResponse::new(ProtocolVersion::LATEST).auth_methods(vec![AuthMethod::Agent(
+            InitializeResponse::new(ProtocolVersion::V1).auth_methods(vec![AuthMethod::Agent(
                 AuthMethodAgent::new("cached_token", "Cached token"),
             )]);
 
@@ -20046,7 +20952,7 @@ mod tests {
 
     #[test]
     fn acp_prompt_capabilities_copy_image_support_from_initialize_response() {
-        let response = InitializeResponse::new(ProtocolVersion::LATEST).agent_capabilities(
+        let response = InitializeResponse::new(ProtocolVersion::V1).agent_capabilities(
             AgentCapabilities::new()
                 .prompt_capabilities(PromptCapabilities::new().image(true).embedded_context(true)),
         );
@@ -20075,7 +20981,7 @@ mod tests {
         let spec = acp_process_spec(GROK_RUNTIME_ID, &setup, std::env::current_dir().unwrap())
             .expect("Grok ACP process spec should resolve");
         let response =
-            InitializeResponse::new(ProtocolVersion::LATEST).auth_methods(vec![AuthMethod::Agent(
+            InitializeResponse::new(ProtocolVersion::V1).auth_methods(vec![AuthMethod::Agent(
                 AuthMethodAgent::new("cached_token", "Cached token"),
             )]);
 

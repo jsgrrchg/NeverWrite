@@ -9,7 +9,7 @@ Thanks for your interest in contributing to NeverWrite. This guide covers everyt
 | **Node.js** | 22+ | Required for desktop app and CI |
 | **npm** | 11+ | Package manager for `apps/desktop` |
 | **pnpm** | 10.33+ | Package manager for `apps/web-clipper` |
-| **Rust** | 1.99.1 | Pinned by `rust-toolchain.toml`; workspace crates use Edition 2021 and the vendored Codex adapter uses Edition 2024 |
+| **Rust** | 1.99.1 | Pinned by `rust-toolchain.toml`; workspace crates use Edition 2021 |
 
 ### Platform-specific
 
@@ -29,7 +29,7 @@ crates/
   index/              Search, link resolution, indexing
   diff/               Diff engine + WASM bindings
   ai/                 Shared AI domain types
-vendor/               Vendored ACP runtimes
+apps/desktop/runtimes/ Locked npm runtime manifests
 scripts/              Automation utilities
 ```
 

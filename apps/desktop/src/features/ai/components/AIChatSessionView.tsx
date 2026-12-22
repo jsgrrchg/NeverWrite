@@ -41,6 +41,7 @@ import {
     REMOVED_GEMINI_ACP_COMPOSER_MESSAGE,
     useChatStore,
 } from "../store/chatStore";
+import { openChatSessionInWorkspace } from "../chatPaneMovement";
 import { AIChatMessageList } from "./AIChatMessageList";
 import { AIChatComposer } from "./AIChatComposer";
 import { AIChatContextBar } from "./AIChatContextBar";
@@ -515,7 +516,15 @@ export function AIChatSessionView({
         "Assistant";
     const isClosedSubagent = Boolean(session?.parentSessionId && session.closedAt);
     const isRemovedGeminiAcpSession = session?.runtimeId === "gemini-acp";
+    const codexChild = session?.runtimeId === "codex-acp" && Boolean(session.parentSessionId);
+    const canStopChild =
+        codexChild &&
+        !isClosedSubagent &&
+        session.runtimeState === "live" &&
+        Boolean(session.canCancelSubagent) &&
+        (session.subagentState === "running" || session.subagentState === "requires_action");
     const agentControlsDisabled =
+        codexChild ||
         !session ||
         isClosedSubagent ||
         isRemovedGeminiAcpSession ||
@@ -1060,8 +1069,14 @@ export function AIChatSessionView({
                     </div>
                 )}
                 {isSubagent ? (
-                    <span
-                        className="max-w-[45%] truncate rounded px-1.5 py-0.5 text-[10px]"
+                    <button
+                        type="button"
+                        disabled={!parentSession}
+                        aria-label={parentTitle ? `Open parent chat ${parentTitle}` : "Parent chat unavailable"}
+                        onClick={() => {
+                            if (parentSession) openChatSessionInWorkspace(parentSession.sessionId);
+                        }}
+                        className="no-drag max-w-[45%] truncate rounded px-1.5 py-0.5 text-[10px] enabled:hover:underline"
                         title={
                             parentTitle
                                 ? `Subagent of ${parentTitle}`
@@ -1076,7 +1091,7 @@ export function AIChatSessionView({
                         {parentTitle
                             ? `Subagent of ${parentTitle}`
                             : "Subagent"}
-                    </span>
+                    </button>
                 ) : null}
                 {!isSubagent && editingKey !== sessionId ? (
                     <button
@@ -1269,7 +1284,7 @@ export function AIChatSessionView({
                         <AIChatComposer
                             key={sessionId}
                             sessionId={sessionId}
-                            parts={composerParts}
+                            parts={codexChild ? EMPTY_COMPOSER_PARTS : composerParts}
                             notes={noteOptions}
                             files={fileOptions}
                             status={session?.status ?? "idle"}
@@ -1285,7 +1300,9 @@ export function AIChatSessionView({
                             )}
                             expanded={composerExpanded}
                             onToggleExpanded={() => setComposerExpanded((v) => !v)}
+                            canStopWhileDisabled={canStopChild}
                             disabled={
+                                codexChild ||
                                 !session ||
                                 isClosedSubagent ||
                                 isRemovedGeminiAcpSession ||
@@ -1294,7 +1311,9 @@ export function AIChatSessionView({
                                 Boolean(session.isResumingSession)
                             }
                             placeholderText={
-                                isClosedSubagent
+                                codexChild
+                                    ? "Read only"
+                                    : isClosedSubagent
                                     ? "This subagent was closed by its parent thread."
                                     : isRemovedGeminiAcpSession
                                       ? REMOVED_GEMINI_ACP_COMPOSER_MESSAGE
@@ -1305,7 +1324,7 @@ export function AIChatSessionView({
                                       : undefined
                             }
                             contextBar={
-                                contextBarAttachments.length > 0 ? (
+                                !codexChild && contextBarAttachments.length > 0 ? (
                                     <AIChatContextBar
                                         attachments={contextBarAttachments}
                                         onRemoveAttachment={handleRemoveAttachment}

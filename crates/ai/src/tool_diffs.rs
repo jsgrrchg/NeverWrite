@@ -2,10 +2,10 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     Diff, Meta, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
 use serde::Deserialize;
@@ -22,11 +22,16 @@ const CLAUDE_CODE_STRUCTURED_PATCH_KEY: &str = "structuredPatch";
 const CLAUDE_CODE_FILE_PATH_KEY: &str = "filePath";
 const CLAUDE_NO_NEWLINE_MARKER: &str = "\\ No newline at end of file";
 
+// (session + tool call, display path). Each file is read at most once without
+// holding the shared state lock during disk I/O.
+type AddSnapshots = HashMap<(String, String), Arc<OnceLock<ExistingTextSnapshot>>>;
+
 #[derive(Debug, Clone, Default)]
 pub struct ToolDiffState {
     calls: Arc<Mutex<HashMap<String, ToolCall>>>,
     session_cwds: Arc<Mutex<HashMap<String, PathBuf>>>,
     write_diffs: Arc<Mutex<HashMap<String, Vec<AiFileDiffPayload>>>>,
+    add_snapshots: Arc<Mutex<AddSnapshots>>,
     /// Key: "session_id::display_path"; value: file content before agent writes.
     file_baselines: Arc<Mutex<HashMap<String, String>>>,
 }
@@ -117,6 +122,88 @@ impl ToolDiffState {
         tool_call: &ToolCall,
     ) -> Vec<AiFileDiffPayload> {
         let cwd = self.session_cwd(session_id);
+        // Codex reports context fragments for edits and can overwrite files
+        // with Add File. Both require extra evidence for whole-file rollback.
+        if tool_call.content.iter().any(|content| {
+            matches!(content,
+            ToolCallContent::Diff(d) if is_update_fragment(d) || is_codex_add(d))
+        }) {
+            let mut diffs = collect_tool_call_diffs(tool_call, cwd.as_deref());
+            let mut paths = HashSet::new();
+            for item in &tool_call.content {
+                let ToolCallContent::Diff(diff) = item else {
+                    continue;
+                };
+                let path = to_display_path(&diff.path, cwd.as_deref());
+                if is_codex_add(diff) {
+                    if let Some(payload) = diffs.iter_mut().find(|d| d.path == path) {
+                        self.resolve_codex_add(session_id, tool_call, cwd.as_deref(), payload);
+                    }
+                    continue;
+                }
+                if !is_update_fragment(diff) {
+                    continue;
+                }
+                if !paths.insert(path.clone()) {
+                    continue;
+                }
+                let fragments: Vec<_> = diffs.iter().filter(|d| d.path == path).collect();
+                let previous = fragments[0].previous_path.as_deref();
+                if fragments
+                    .iter()
+                    .any(|f| f.previous_path.as_deref() != previous || f.reversible)
+                {
+                    continue;
+                }
+                let before = self.get_file_baseline(session_id, previous.unwrap_or(&path));
+                let after = cwd.as_ref().and_then(|root| {
+                    if tool_call.status != ToolCallStatus::Completed {
+                        return None;
+                    }
+                    let file = root.join(&path).canonicalize().ok()?;
+                    if !file.starts_with(root.canonicalize().ok()?)
+                        || !file.is_file()
+                        || file.metadata().ok()?.len() > 8 * 1024 * 1024
+                    {
+                        return None;
+                    }
+                    fs::read_to_string(file).ok()
+                });
+                let pure_move = previous.is_some()
+                    && fragments.len() == 1
+                    && fragments[0].old_text.as_deref() == Some("")
+                    && fragments[0].new_text.as_deref() == Some("");
+                let snapshot = if pure_move {
+                    after
+                        .filter(|disk| before.as_ref().is_none_or(|old| disk == old))
+                        .map(|disk| (disk.clone(), disk))
+                } else if let Some(before) = before {
+                    apply_fragments(&before, &fragments, false)
+                        .filter(|expected| after.as_ref().is_none_or(|disk| disk == expected))
+                        .map(|new| (before, new))
+                } else {
+                    after.and_then(|disk| {
+                        apply_fragments(&disk, &fragments, true).map(|old| (old, disk))
+                    })
+                };
+                if let Some((old, new)) = snapshot {
+                    let mut full = fragments[0].clone();
+                    let hunks: Vec<_> = fragments
+                        .iter()
+                        .filter_map(|f| f.hunks.as_ref())
+                        .flatten()
+                        .cloned()
+                        .collect();
+                    full.hunks = (!hunks.is_empty()).then_some(hunks);
+                    full.old_text = Some(old);
+                    full.new_text = Some(new);
+                    full.reversible = true;
+                    diffs.retain(|d| d.path != path);
+                    diffs.push(full);
+                }
+            }
+            return diffs;
+        }
         let actual = collect_tool_call_diffs(tool_call, cwd.as_deref());
 
         if tool_call.status != ToolCallStatus::Failed {
@@ -130,9 +217,65 @@ impl ToolDiffState {
         actual
     }
 
+    fn resolve_codex_add(
+        &self,
+        session_id: &str,
+        call: &ToolCall,
+        cwd: Option<&Path>,
+        diff: &mut AiFileDiffPayload,
+    ) {
+        let Some(root) = cwd else { return };
+        let key = (
+            call_key(session_id, &call.tool_call_id.0),
+            diff.path.clone(),
+        );
+        let snapshot = {
+            let Ok(mut snapshots) = self.add_snapshots.lock() else {
+                return;
+            };
+            snapshots.entry(key).or_default().clone()
+        };
+        // Freeze the first observation for this tool. A completed patch alone
+        // cannot distinguish a creation from an overwrite.
+        let before = snapshot.get_or_init(|| {
+            if !matches!(
+                call.status,
+                ToolCallStatus::Pending | ToolCallStatus::InProgress
+            ) {
+                return ExistingTextSnapshot::Unavailable;
+            }
+            match read_add_snapshot(root, &diff.path) {
+                // An editor baseline contradicts a missing file. Never authorize
+                // deletion when the two observations disagree.
+                ExistingTextSnapshot::Missing
+                    if self.get_file_baseline(session_id, &diff.path).is_some() =>
+                {
+                    ExistingTextSnapshot::Unavailable
+                }
+                // Even in_progress can arrive after the write.
+                ExistingTextSnapshot::Text(text) if Some(&text) == diff.new_text.as_ref() => {
+                    ExistingTextSnapshot::Unavailable
+                }
+                snapshot => snapshot,
+            }
+        });
+        match before {
+            ExistingTextSnapshot::Missing => diff.reversible = true,
+            ExistingTextSnapshot::Text(text) => {
+                diff.kind = "update".into();
+                diff.old_text = Some(text.clone());
+                diff.reversible = true;
+            }
+            ExistingTextSnapshot::Unavailable => {}
+        }
+    }
+
     pub fn clear_session(&self, session_id: &str) {
         let prefix = format!("{session_id}::");
 
+        if let Ok(mut guard) = self.add_snapshots.lock() {
+            guard.retain(|(key, _), _| !key.starts_with(&prefix));
+        }
         if let Ok(mut guard) = self.calls.lock() {
             guard.retain(|key, _| !key.starts_with(&prefix));
         }
@@ -148,6 +291,9 @@ impl ToolDiffState {
     }
 
     pub fn clear_all(&self) {
+        if let Ok(mut guard) = self.add_snapshots.lock() {
+            guard.clear();
+        }
         if let Ok(mut guard) = self.calls.lock() {
             guard.clear();
         }
@@ -166,7 +312,7 @@ impl ToolDiffState {
         resolve_tool_path(display_path, self.session_cwd(session_id).as_deref())
     }
 
-    fn session_cwd(&self, session_id: &str) -> Option<PathBuf> {
+    pub fn session_cwd(&self, session_id: &str) -> Option<PathBuf> {
         self.session_cwds
             .lock()
             .ok()
@@ -401,6 +547,7 @@ enum DiffCacheQuality {
     Anchored,
 }
 
+#[derive(Debug)]
 enum ExistingTextSnapshot {
     Missing,
     Text(String),
@@ -907,6 +1054,40 @@ fn to_display_path(file_path: &Path, cwd: Option<&Path>) -> String {
     file_path.to_string_lossy().to_string()
 }
 
+fn read_add_snapshot(root: &Path, path: &str) -> ExistingTextSnapshot {
+    let relative = Path::new(path);
+    if relative.components().any(|c| {
+        !matches!(
+            c,
+            std::path::Component::Normal(_) | std::path::Component::CurDir
+        )
+    }) {
+        return ExistingTextSnapshot::Unavailable;
+    }
+    let mut file = root.to_path_buf();
+    for component in relative.components() {
+        file.push(component);
+        match fs::symlink_metadata(&file) {
+            Ok(meta) if !meta.is_symlink() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return ExistingTextSnapshot::Missing
+            }
+            _ => return ExistingTextSnapshot::Unavailable,
+        }
+    }
+    if !file
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= 8 * 1024 * 1024)
+    {
+        return ExistingTextSnapshot::Unavailable;
+    }
+    // Never infer creation if the file disappears between stat and read.
+    match fs::read_to_string(file) {
+        Ok(text) => ExistingTextSnapshot::Text(text),
+        Err(_) => ExistingTextSnapshot::Unavailable,
+    }
+}
+
 fn read_existing_text_snapshot(path: &Path) -> ExistingTextSnapshot {
     match fs::read(path) {
         Ok(bytes) => match String::from_utf8(bytes) {
@@ -1049,6 +1230,48 @@ fn has_reliable_old_text(old_text: Option<&str>) -> bool {
     matches!(old_text, Some(text) if text != FILE_DELETED_PLACEHOLDER)
 }
 
+fn is_codex_add(diff: &Diff) -> bool {
+    diff.meta
+        .as_ref()
+        .and_then(|m| m.get("neverwriteCodexAdd"))
+        .and_then(|v| v.as_bool())
+        == Some(true)
+}
+
+fn is_update_fragment(diff: &Diff) -> bool {
+    diff.meta
+        .as_ref()
+        .and_then(|m| m.get("kind"))
+        .and_then(|v| v.as_str())
+        == Some("update")
+}
+
+fn apply_fragments(
+    source: &str,
+    fragments: &[&AiFileDiffPayload],
+    reverse: bool,
+) -> Option<String> {
+    let mut result = String::new();
+    let mut cursor = 0;
+    for fragment in fragments {
+        let old = fragment.old_text.as_deref()?;
+        let new = fragment.new_text.as_deref()?;
+        let (needle, replacement) = if reverse { (new, old) } else { (old, new) };
+        if needle.is_empty() || old == new {
+            return None;
+        }
+        let index = source.find(needle)?;
+        if index < cursor || source.rfind(needle)? != index {
+            return None;
+        }
+        result.push_str(&source[cursor..index]);
+        result.push_str(replacement);
+        cursor = index + needle.len();
+    }
+    result.push_str(&source[cursor..]);
+    Some(result)
+}
+
 fn classify_diff_kind(
     diff: &Diff,
     raw_input: Option<&serde_json::Value>,
@@ -1056,6 +1279,9 @@ fn classify_diff_kind(
 ) -> &'static str {
     if previous_path.is_some() {
         return "move";
+    }
+    if is_update_fragment(diff) {
+        return "update";
     }
     if is_edit_tool_input(raw_input) {
         return "update";
@@ -1087,12 +1313,14 @@ fn map_diff_payload(
     let text_changed = old_text
         .map(|text| text != diff.new_text)
         .unwrap_or(!diff.new_text.is_empty());
-    let reversible = match kind {
-        "add" => true,
-        "delete" | "update" => has_reliable_old_text(old_text),
-        "move" => previous_path.is_some() && (!text_changed || has_reliable_old_text(old_text)),
-        _ => false,
-    };
+    let reversible = !is_update_fragment(diff)
+        && !is_codex_add(diff)
+        && match kind {
+            "add" => true,
+            "delete" | "update" => has_reliable_old_text(old_text),
+            "move" => previous_path.is_some() && (!text_changed || has_reliable_old_text(old_text)),
+            _ => false,
+        };
 
     AiFileDiffPayload {
         path: to_display_path(&diff.path, cwd),
@@ -1117,7 +1345,7 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    use agent_client_protocol::schema::v1::{
+    use agent_client_protocol::v1::schema::{
         Content, Diff, Meta, ToolCallContent, ToolCallId, ToolCallStatus, ToolCallUpdate,
         ToolCallUpdateFields,
     };
@@ -1133,6 +1361,31 @@ mod tests {
             .as_nanos();
         let counter = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!("neverwrite-tool-diffs-{suffix}-{counter}"))
+    }
+
+    #[test]
+    fn codex_fragments_need_a_unique_snapshot_before_rollback() {
+        let state = ToolDiffState::default();
+        let call = ToolCall::new(ToolCallId::from("patch"), "Edit files").content(
+            [("one", "ONE"), ("two", "TWO")]
+                .into_iter()
+                .map(|(old, new)| {
+                    ToolCallContent::Diff(Diff::new("a.md", new).old_text(old).meta(
+                        Meta::from_iter([("kind".into(), serde_json::json!("update"))]),
+                    ))
+                })
+                .collect::<Vec<_>>(),
+        );
+        state.register_file_baseline("s", "a.md", "one one two".into());
+        assert!(state
+            .normalized_diffs_for_tool_call("s", &call)
+            .iter()
+            .all(|d| !d.reversible));
+        state.register_file_baseline("s", "a.md", "a one and two!".into());
+        let diffs = state.normalized_diffs_for_tool_call("s", &call);
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].new_text.as_deref(), Some("a ONE and TWO!"));
+        assert!(diffs[0].reversible);
     }
 
     #[test]

@@ -17,12 +17,6 @@ CLAUDE.md
 .trash/
 apps/desktop/embedded/
 apps/desktop/.cache/
-# Vendored runtimes are committed intentionally. Ignore only local build/install
-# byproducts inside vendor/, not the vendored source trees themselves.
-vendor/**/target/
-vendor/**/node_modules/
-vendor/**/.vite/
-vendor/**/.vite-temp/
 apps/desktop/dist/
 apps/desktop/dist-electron/
 apps/desktop/dist-electron*/

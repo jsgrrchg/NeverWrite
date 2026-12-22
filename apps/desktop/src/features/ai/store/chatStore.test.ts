@@ -20420,6 +20420,31 @@ describe("chatStore", () => {
         });
     });
 
+    it("only cancels a running Codex child with permission and waits for its state update", async () => {
+        const child = {
+            ...createSessionWithTrackedFiles("session-child", []),
+            parentSessionId: "parent",
+            runtimeId: "codex-acp",
+            runtimeState: "live" as const,
+            status: "streaming" as const,
+            subagentState: "running",
+            vaultPath: "/vault",
+        };
+        useVaultStore.setState({ vaultPath: "/vault" });
+        useChatStore.setState({
+            sessionsById: { [child.sessionId]: child },
+            sessionOrder: [child.sessionId],
+            activeSessionId: child.sessionId,
+        });
+        invokeMock.mockClear();
+        await useChatStore.getState().stopStreaming(child.sessionId);
+        expect(invokeMock).not.toHaveBeenCalled();
+        useChatStore.getState().upsertSession({ ...child, canCancelSubagent: true });
+        await useChatStore.getState().stopStreaming(child.sessionId);
+        expect(invokeMock).toHaveBeenCalledWith("ai_cancel_turn", { sessionId: child.sessionId });
+        expect(useChatStore.getState().sessionsById[child.sessionId]?.status).toBe("streaming");
+    });
+
     it("persists background child tool activity even when the child is not open", async () => {
         const parent = {
             ...createSessionWithTrackedFiles("session-parent", []),
@@ -20566,7 +20591,7 @@ describe("chatStore", () => {
         });
     });
 
-    it("does not send direct prompts to subagents closed by their parent", async () => {
+    it.each([null, "123"])("blocks direct Codex child prompts with closedAt=%s", async (closedAt) => {
         const parent = {
             ...createSessionWithTrackedFiles("session-parent", []),
             runtimeId: "codex-acp",
@@ -20577,7 +20602,7 @@ describe("chatStore", () => {
         const child = {
             ...createSessionWithTrackedFiles("session-child", []),
             parentSessionId: parent.sessionId,
-            closedAt: "123",
+            closedAt,
             runtimeId: "codex-acp",
             runtimeSessionId: "runtime-child",
             runtimeState: "live" as const,

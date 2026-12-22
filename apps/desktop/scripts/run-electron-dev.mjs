@@ -1,16 +1,12 @@
-import { execFile, spawn } from "node:child_process";
+import { prepareCodexRuntime } from "./codex-runtime.mjs";
+import { spawn } from "node:child_process";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 
 import { isWindows } from "./common.mjs";
 import { prepareClaudeRuntime } from "./claude-runtime.mjs";
 import { preparePiRuntime } from "./pi-runtime.mjs";
-import {
-    parseRustcHostTarget,
-    resolveCodexV8CargoEnvironment,
-} from "./codex-v8-artifacts.mjs";
 import {
     signalExitCode,
     terminateChild,
@@ -19,9 +15,7 @@ import {
 
 
 const rootDir = fileURLToPath(new URL("..", import.meta.url));
-const workspaceRoot = path.resolve(rootDir, "../..");
 const rendererUrl = "http://127.0.0.1:5174";
-const execFileAsync = promisify(execFile);
 
 let vite = null;
 let electron = null;
@@ -110,25 +104,7 @@ process.on("unhandledRejection", (error) => {
 async function main() {
     await Promise.all([prepareClaudeRuntime(), preparePiRuntime()]);
 
-    const { stdout: rustcVersion } = await execFileAsync("rustc", ["-vV"], {
-        cwd: workspaceRoot,
-    });
-    const codexV8Environment = await resolveCodexV8CargoEnvironment({
-        targetTriple: parseRustcHostTarget(rustcVersion),
-    });
-
-    await runOnce(
-        "cargo",
-        [
-            "build",
-            "--locked",
-            "--manifest-path",
-            "../../vendor/codex-acp/Cargo.toml",
-            "--bins",
-        ],
-        codexV8Environment,
-    );
-
+    await prepareCodexRuntime();
     await runOnce(
         "cargo",
         ["build", "-p", "neverwrite-native-backend"],

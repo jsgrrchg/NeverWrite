@@ -1,0 +1,8 @@
+{
+  "version": "2.16.1",
+  "codex": "0.178.0",
+  "runtimeFiles": {
+    "dist/index.js": "77c95bbf6cc06e488f3c245195172a9b6bdb8b6e08a1543c3521111c22f31b73",
+    "node_modules/@openai/codex/bin/codex.js": "f9b71b1aa583ce0044f5b064997068db96696706e1922eff0dd071e25d9e6004"
+  }
+}

@@ -19,17 +19,17 @@ and terminal-auth routing helpers are in
 
 | Runtime id | Runtime command | Bundled in release | Auth methods exposed by NeverWrite |
 | --- | --- | --- | --- |
-| `codex-acp` | `codex-acp` | Yes. Staged as a sidecar binary. | ChatGPT account, OpenAI API key, Codex API key |
+| `codex-acp` | `codex-acp` | Yes. Embedded Node and the Codex CLI. | ChatGPT account, OpenAI API key, Codex API key |
 | `claude-acp` | Claude ACP adapter | Yes. Staged as a prepared npm runtime plus embedded Node. | Claude subscription terminal login, Anthropic Console terminal login, Anthropic API key, custom Anthropic-compatible gateway |
 | `grok-acp` | `grok --no-auto-update agent stdio` | No. Must be available from PATH or a configured binary override. | Grok terminal login, xAI API key |
 | `kilo-acp` | `kilo acp` | No. Must be available from PATH or a configured binary override. | Kilo terminal login |
 | `opencode-acp` | `opencode acp` | No. Must be available from PATH or a configured binary override. | OpenCode terminal login |
 | `pi-acp` | Bundled `pi-acp` adapter launching the user's `pi` CLI | Yes. Staged as a prepared npm runtime plus embedded Node; the Pi CLI is not bundled. | Managed externally by Pi |
 
-All built-in and custom runtimes use the native backend's shared ACP actor and
-ACP wire protocol v1. There is no separate Grok protocol implementation or
-vendored legacy ACP SDK. The backend uses `agent-client-protocol` 3.3.0 with
-schema 1.11.0; these SDK package versions are not the wire protocol version.
+The bundled Codex adapter uses ACP v2 for sessions. Authentication setup and
+other providers, including custom executables, use ACP v1. The backend uses
+`agent-client-protocol` 5.9.0 with schema 1.25.0. The Codex model and session
+history determine the multi-agent engine independently of the ACP version.
 
 Model, mode, and reasoning selectors use advertised ACP `configOptions` and
 `session/set_config_option`. Grok's old `models` and `_meta.modelState` fields
@@ -59,7 +59,7 @@ For every provider, the backend resolves the runtime command in this order:
 1. Provider-specific `NEVERWRITE_*_ACP_BIN` environment override.
 2. Custom binary path saved through the backend setup payload.
 3. Packaged release resources, when available.
-4. Development vendor fallback for Codex or the prepared runtime caches for Claude and Pi.
+4. Prepared runtime caches for Codex, Claude and Pi.
 5. A command found on the app process `PATH`.
 6. macOS Homebrew fallback paths for Grok and OpenCode.
 
@@ -143,17 +143,25 @@ Use one of:
 - Existing CLI auth in `~/.codex/auth.json`.
 - Process environment `OPENAI_API_KEY` or `CODEX_API_KEY`.
 
-In releases, `codex-acp` and its `codex-code-mode-host` companion are bundled
-under `native-backend/binaries/`. NeverWrite launches `codex-acp`; the companion
-is required for Codex code-mode features. In development, build or point to a
-local runtime pair if the vendor fallback is not present.
+The embedded Node executable starts the published Codex ACP adapter at
+`embedded/codex-acp/dist/index.js`. It launches its locked Codex CLI and App Server.
+For API keys, the native sidecar invokes the CLI with the ephemeral credential
+store so that signing in leaves the CLI's saved ChatGPT login intact. A configured
+`CODEX_PATH` still selects the CLI. NeverWrite disables the adapter's raw App Server
+trace because it can contain login payloads.
 
-The vendored adapter currently embeds Codex `0.171.0` and retains NeverWrite's
-ACP v1 product contracts, using Rust `1.99.1` and verified V8 `152.2.0`
-artifacts with upstream's pinned Rust-side cppgc alignment patch. Updating a
-global Codex CLI does not update this pair.
-The runtime's source pins, compatibility tests and rollback procedure are in
-[`vendor/README.md`](../vendor/README.md#codex-01710-compatibility-baseline).
+Run `npm run codex:prepare` from `apps/desktop` to prepare the development cache.
+See [Codex runtime maintenance](../apps/desktop/runtimes/codex/README.md).
+
+The parent session owns delegation. Child chats show activity, messages and
+permission requests. Use Stop subagent when the adapter advertises cancellation.
+An idle child can receive more work from its parent.
+
+The bundled adapter also supports local slash prompts from `$CODEX_HOME/prompts/*.md`
+(default `~/.codex/prompts`). A file named `draft.md` adds `/draft` unless the
+provider already advertises it. NeverWrite expands `$1` through `$9`, `$ARGUMENTS`
+and named arguments such as `$TOPIC` once when dispatching a turn. Use
+`/draft TOPIC="chapter one"` for a value containing spaces.
 
 ### Claude
 
@@ -245,8 +253,7 @@ CLI with login/API-key auth, a prompt, permission approval, cancellation, and
 saved-chat recovery; check model selection only if the CLI advertises it.
 
 Removing the old SDK also removes its `rmcp` dependency from the root Cargo
-workspace and lockfile. The separately built `vendor/codex-acp` workspace and
-external runtime dependencies are outside this removal.
+workspace and lockfile.
 
 Disconnecting Grok in NeverWrite clears local NeverWrite setup state. For stored
 xAI API keys, it also deletes the local keyring secret. For Grok CLI login, it
@@ -290,11 +297,7 @@ These `NEVERWRITE_*` variables are relevant to AI runtime setup and packaging:
 | `NEVERWRITE_NATIVE_BACKEND_PATH` | Forces Electron to use a specific native backend sidecar. Useful when testing a local sidecar build. |
 | `NEVERWRITE_ELECTRON_ACP_RESOURCE_DIR` | Internal packaged-resource directory used by Electron to expose bundled ACP resources to the backend. |
 | `NEVERWRITE_NATIVE_BACKEND_BUNDLE_BIN` | Packaging override for the native backend binary staged into Electron. |
-| `NEVERWRITE_CODEX_ACP_BUNDLE_BIN` | Packaging override for the Codex binary staged into Electron. |
-| `NEVERWRITE_CODEX_CODE_MODE_HOST_BUNDLE_BIN` | Packaging override for the Codex standalone code-mode host staged into Electron. Must be provided with `NEVERWRITE_CODEX_ACP_BUNDLE_BIN`. |
-| `NEVERWRITE_CODEX_ACP_BUNDLE_BIN_ARM64` / `NEVERWRITE_CODEX_ACP_BUNDLE_BIN_X64` | Target-specific macOS universal packaging inputs for the Codex ACP binary. Each configured slice requires its matching host override. |
-| `NEVERWRITE_CODEX_CODE_MODE_HOST_BUNDLE_BIN_ARM64` / `NEVERWRITE_CODEX_CODE_MODE_HOST_BUNDLE_BIN_X64` | Target-specific macOS universal packaging inputs for the standalone code-mode host. |
-| `NEVERWRITE_EMBEDDED_NODE_BIN` | Packaging override for the embedded Node binary used by bundled Claude. |
+| `NEVERWRITE_EMBEDDED_NODE_BIN` | Packaging override for the embedded Node binary shared by Codex, Claude and Pi. |
 | `NEVERWRITE_EMBEDDED_NODE_BIN_ARM64` / `NEVERWRITE_EMBEDDED_NODE_BIN_X64` | Packaging overrides for macOS universal embedded Node inputs. |
 | `NEVERWRITE_EMBEDDED_NODE_VERSION` | Embedded Node download version used by sidecar staging when no Node binary override is supplied. |
 | `NEVERWRITE_CLAUDE_EMBEDDED_DIR` | Packaging override for a complete prepared Claude runtime at the pinned baseline, with native packages for the target. |
@@ -351,7 +354,7 @@ Runtime staging is handled by
 [`stage-electron-sidecar.mjs`](../apps/desktop/scripts/stage-electron-sidecar.mjs):
 
 - Builds or resolves the target-specific native backend.
-- Builds or resolves the target-specific Codex runtime pair: `codex-acp` and `codex-code-mode-host`. Both are built by one Cargo invocation with the committed lockfile and the same verified V8 archive/binding pair.
+- Prepares the locked Codex npm graph and the native CLI and code-mode host for each target.
 - Inspects Mach-O, PE, or ELF headers before staging so host-architecture artifacts cannot be reused accidentally for a cross-compiled target. macOS slices are checked before `lipo`, and the produced universal binaries are checked again afterward.
 - Downloads or uses an overridden embedded Node runtime.
 - Prepares the pinned Claude npm dependency from `apps/desktop/runtimes/claude/`,
@@ -381,20 +384,13 @@ assistant response and cancellation. See the
 [runtime maintenance guide](../apps/desktop/runtimes/claude/README.md) for the
 preparer, override contract and cross-platform smoke matrix.
 
-The release workflow [`release-desktop.yml`](../.github/workflows/release-desktop.yml) builds the lockfile-pinned, target-specific Codex runtime pair, requires checksum-verified V8 artifacts for both binaries, downloads embedded Node for the target, exports the bundle override variables, and verifies macOS universal binaries for the native backend, both Codex binaries, and embedded Node.
-
-Current packaging expectations:
-
-- Codex is bundled as a native runtime pair: the `codex-acp` sidecar and the
-  `codex-code-mode-host` companion.
+- Codex ships both native packages on universal macOS. Each architecture is validated independently.
 - Claude is bundled through embedded Node plus the prepared npm runtime.
 - Grok is integrated but not bundled by default.
 - Kilo is integrated but not bundled by default.
 - OpenCode is integrated but not bundled by default.
 
-The packaged sidecar smoke sends ACP `initialize`, `session/new`, and `session/prompt` requests to `codex-acp` using an isolated temporary `CODEX_HOME` and deterministic local Responses mock. It verifies that an inline image reaches the Responses request, keeps the packaged host beside the ACP executable as required by the current install context, verifies the code-mode tool output and final assistant response, and inspects the ACP process tree to prove the standalone `codex-code-mode-host` process was launched.
-
-The smoke also runs a fail-closed case from an isolated ACP directory without a sibling host and requires an actionable missing-host diagnostic before checking that the native backend responds to ping. This catches missing, non-executable, wrong-architecture, or silently bypassed companion binaries before release assets are staged.
+The packaged sidecar smoke sends ACP `initialize`, `session/new`, and `session/prompt` requests to `codex-acp` using an isolated temporary `CODEX_HOME` and deterministic local Responses mock. It verifies that an inline image reaches the Responses request, verifies the code-mode tool output and final assistant response, and inspects the ACP process tree to prove the standalone `codex-code-mode-host` process was launched.
 
 ## Troubleshooting
 
@@ -411,8 +407,7 @@ Common fixes:
 - Supply a custom binary path through `ai_update_setup` if you are exercising
   the backend API directly or a caller that exposes this field.
 - For Grok, Kilo, or OpenCode, install the CLI separately; they are not bundled in releases.
-- For packaged Codex or Claude, check that `native-backend/binaries/` and
-  `native-backend/embedded/` exist inside the packaged app resources.
+- For packaged Codex or Claude, check that `native-backend/embedded/` exist inside the packaged app resources.
 
 ### Auth Not Ready
 
@@ -464,8 +459,7 @@ GUI-launched apps often inherit a different PATH than interactive shells.
 
 ### Packaged vs Development Differences
 
-Development resolves Codex from its vendor binary and Claude from its prepared
-host-target cache (`npm run claude:prepare`). Packaged builds resolve both from
+Development uses the caches generated by `npm run codex:prepare` and `npm run claude:prepare`. Packaged builds resolve both from
 `NEVERWRITE_ELECTRON_ACP_RESOURCE_DIR`, which Electron sets to the staged
 resources directory. Grok, Kilo, and OpenCode still require an external
 CLI or explicit runtime override in both development and packaged builds.

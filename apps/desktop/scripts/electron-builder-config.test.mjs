@@ -49,26 +49,18 @@ test("macOS universal x64ArchFiles covers packaged native binaries", () => {
     assert.equal(typeof pattern, "string");
     assert.equal(
         minimatch(
-            "Contents/Resources/native-backend/binaries/codex-acp",
+            "Contents/Resources/native-backend/embedded/codex-acp/dist/index.js",
             pattern,
         ),
         true,
     );
     assert.equal(
         minimatch(
-            "Contents/Resources/native-backend/binaries/codex-code-mode-host",
+            "Contents/Resources/native-backend/embedded/codex-acp/node_modules/@openai/codex/bin/codex.js",
             pattern,
         ),
         true,
     );
-    for (const binary of ["codex-acp", "codex-code-mode-host"]) {
-        assert.equal(
-            config.mac.binaries.includes(
-                `Contents/Resources/native-backend/binaries/${binary}`,
-            ),
-            true,
-        );
-    }
     assert.equal(
         minimatch(
             "Contents/Resources/app.asar.unpacked/node_modules/@napi-rs/canvas-darwin-arm64/skia.darwin-arm64.node",
@@ -137,8 +129,8 @@ test("resource verification accepts complete Codex runtime fixtures on every pla
     }
 });
 
-test("resource verification fails when only the code-mode host is missing", async () => {
-    const missingPath = "native-backend/binaries/codex-code-mode-host";
+test("resource verification fails when the Codex launcher is missing", async () => {
+    const missingPath = "native-backend/embedded/codex-acp/node_modules/@openai/codex/bin/codex.js";
     const appOutDir = await fs.mkdtemp(
         path.join(os.tmpdir(), "neverwrite-linux-package-"),
     );
@@ -153,7 +145,7 @@ test("resource verification fails when only the code-mode host is missing", asyn
                 electronPlatformName: "linux",
                 appOutDir,
             }),
-            /codex-code-mode-host/,
+            /codex\.js/,
         );
     } finally {
         await fs.rm(appOutDir, { recursive: true, force: true });

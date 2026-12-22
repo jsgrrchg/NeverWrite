@@ -463,10 +463,6 @@ export function HistorySessionList({
                                 <div className="flex flex-col gap-0.5">
                                     {groupSessions.flatMap(
                                         (hierarchyGroup) => {
-                                            const parentTitle =
-                                                getSessionTitle(
-                                                    hierarchyGroup.root,
-                                                );
                                             const rows = [
                                                 {
                                                     session:
@@ -486,11 +482,13 @@ export function HistorySessionList({
                                                 ...hierarchyGroup.visibleChildren.map(
                                                     (session) => ({
                                                         session,
-                                                        depth: 1,
+                                                        depth: hierarchyGroup.ancestry.get(session.sessionId)?.depth ?? 1,
                                                         badgeLabel: "Agent",
                                                         canRename: false,
                                                         childCount: 0,
-                                                        parentTitle,
+                                                        parentTitle: getSessionTitle(
+                                                            hierarchyGroup.ancestry.get(session.sessionId)?.parent ?? hierarchyGroup.root,
+                                                        ),
                                                     }),
                                                 ),
                                             ];

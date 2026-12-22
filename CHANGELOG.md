@@ -34,6 +34,13 @@ refactors, dependency updates, CI changes, and code cleanup do not belong here.
 
 ---
 
+## Unreleased
+
+### Changed
+
+- Switched bundled Codex to the upstream ACP adapter `2.16.1` with Codex CLI `0.178.0`.
+- Codex child chats show delegated work and messages. Send new instructions through the parent chat. You can stop an individual child when Codex allows it.
+
 ## [0.8.16] - 2026-11-20
 
 ### Changed

@@ -78,6 +78,7 @@ jobs:
           cache-dependency-path: |
               apps/desktop/package-lock.json
               apps/desktop/runtimes/claude/package-lock.json
+              apps/desktop/runtimes/codex/package-lock.json
               apps/desktop/runtimes/pi/package-lock.json
 
       - name: Setup Rust toolchain
@@ -117,6 +118,13 @@ jobs:
 
       - name: Build native desktop sidecar
         run: cargo build -p neverwrite-native-backend
+
+      - name: Verify Codex ACP and native session lifecycle
+        working-directory: apps/desktop
+        run: |
+          npm run codex:prepare
+          npm run test:codex-runtime
+          npm run codex:smoke
 
       - name: Run vault/editor smoke
         working-directory: apps/desktop

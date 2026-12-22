@@ -56,8 +56,7 @@ crates/
   diff/                 Diff/action-log engine and WASM bindings for review
   ai/                   Shared AI runtime/session/events/persistence types
 
-vendor/
-  codex-acp/            Vendored Codex ACP adapter used for release builds
+apps/desktop/runtimes/  Locked npm runtime manifests
 
 scripts/                Root release, appcast, version, and validation utilities
 release/appcast/        Appcast and release topology documentation
@@ -216,9 +215,7 @@ Settings / AI chat UI
 
 The backend combines built-in descriptors for Codex, Claude, Grok, Kilo,
 OpenCode, and Pi with active custom ACP definitions persisted in app data.
-Codex has vendored release inputs under `vendor/`; Claude and the Pi ACP adapter
-are prepared from exact npm dependencies under `apps/desktop/runtimes/claude/`
-and `apps/desktop/runtimes/pi/`. The Pi adapter runs with embedded Node, while
+Codex, Claude and Pi use exact npm dependencies under `apps/desktop/runtimes/`. The Pi adapter runs with embedded Node, while
 the user's Pi CLI must be installed separately and available on `PATH`; Pi owns
 its model and credential configuration. Grok, Kilo, and OpenCode are integrated
 as external runtimes that must be found on `PATH` or configured by override.
@@ -227,8 +224,9 @@ to the renderer's built-in authentication catalog.
 
 The native backend owns custom definition validation, isolated launch snapshots, process ownership, and tombstones retained for history. The renderer refreshes the dynamic catalog atomically after a definition changes, while existing sessions preserve their recorded runtime identity and launch fingerprint.
 
-All built-in and custom runtimes share one ACP v1 actor, including session
-startup, authentication transport, notifications, permissions, and cancellation.
+The bundled Codex adapter uses ACP v2 for sessions and signals turn completion
+through an idle state update. The native backend shares event handling, permissions
+and history with the ACP v1 connections used by other providers and custom binaries.
 Provider-specific launch arguments, credentials, capabilities, and continuation
 policies remain in the runtime integration. Grok uses advertised session config
 options for model selection, or delegates it to the CLI when none are exposed;
@@ -309,8 +307,7 @@ Release builds stage more than the renderer bundle:
   release asset staging, bundle verification, and smoke tests.
 - Root release/appcast utilities live in [`scripts`](../scripts), with appcast
   details in [`release/appcast/README.md`](../release/appcast/README.md).
-- Vendored Codex components are documented in
-  [`vendor/README.md`](../vendor/README.md).
+- [Codex runtime maintenance](../apps/desktop/runtimes/codex/README.md)
 - The packaged Claude npm runtime is documented in
   [`apps/desktop/runtimes/claude/README.md`](../apps/desktop/runtimes/claude/README.md).
 - The packaged Pi ACP adapter is documented in

@@ -91,7 +91,7 @@ export function runtimeBinaryFileName(buildTarget, baseName) {
 
 export function requiredStagedResourcePaths(buildTarget) {
     return [
-        path.join("binaries", runtimeBinaryFileName(buildTarget, "codex-acp")),
+        path.join("embedded", "codex-acp", "dist", "index.js"),
         path.join(
             "embedded",
             "node",
