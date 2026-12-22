@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { createClaudeSmokeMock } from "./smoke-claude-runtime.mjs";
 
 const marker = "NEVERWRITE_CLAUDE_SMOKE";
-const model = "claude-sonnet-5-5";
+const model = "claude-sonnet-5-6";
 const post = (mock, messages, extra = {}) => fetch(`${mock.baseUrl}/v1/messages`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },

@@ -55,7 +55,7 @@ execute the actual parser from a temporary isolated copy, with a parent timeout.
 
 `npm run claude:smoke` runs the actual adapter and native Claude CLI against a
 local Anthropic mock. It checks `--version`, `--cli --version`, ACP initialization,
-session creation, discovery and selection of Sonnet 5.5 via `sonnet`, the exact model
+session creation, discovery and selection of Sonnet 5.6 via `sonnet`, the exact model
 ID on provider requests (including tool followups), an actual Read tool result,
 assistant output, and cancellation
 of a pending inference request. The smoke uses a temporary profile and workspace,
@@ -454,11 +454,10 @@ runtime patches are needed. This covers the update notice
 
 Local validation of `0.119.2` on Linux x64 (Node `22.23.1`): preparation succeeded
 against the new baseline; preparation/watcher/smoke-harness tests (9),
-published-runtime contracts (6) and `npm run electron:ai-runtime:smoke` passed.
-`npm run claude:smoke` fails: it still requires `sonnet` to be Sonnet 5.5
-(`claude-sonnet-5-5`), and the published CLI now resolves it to Sonnet 5.6. Temporary
-copies of that smoke which expect `claude-sonnet-5-6`, `claude-opus-5-6` and
-`claude-haiku-5-5` passed selection, provider model ID, Read and cancellation.
+published-runtime contracts (6), the mock-provider smoke and
+`npm run electron:ai-runtime:smoke` passed. The smoke now expects `sonnet` to be
+Sonnet 5.6 (`claude-sonnet-5-6`). Temporary copies of it for `claude-opus-5-6` and
+`claude-haiku-5-5` also passed selection, provider model ID, Read and cancellation.
 Real-account login and packaged-app/platform CI smokes were not run locally.
 
 The push-only authStatus, goal, AIR session-failure and JetBrains file-audit
