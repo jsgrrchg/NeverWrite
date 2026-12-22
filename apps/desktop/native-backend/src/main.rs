@@ -896,7 +896,7 @@ impl NativeBackend {
             "ai_set_config_option" => self.ai.set_config_option(&args),
             "ai_start_conversation_turn" => self.ai.start_conversation_turn(&args),
             "ai_send_message" => self.ai.send_message(&args, &self.ai_history),
-            "ai_cancel_turn" => self.ai.cancel_turn(&args),
+            "ai_cancel_turn" => self.ai.start_cancel_turn(&args)?.finish(),
             "ai_respond_permission" => self.ai.respond_permission(&args),
             "ai_respond_user_input" => self.ai.respond_user_input(&args),
             "ai_respond_url_elicitation" => self.ai.respond_url_elicitation(&args),
@@ -3137,6 +3137,23 @@ fn write_output(output: &RpcOutput) -> io::Result<()> {
     stdout.flush()
 }
 
+fn rpc_response(id: Value, result: Result<Value, String>) -> RpcOutput {
+    match result {
+        Ok(result) => RpcOutput::Response {
+            id,
+            ok: true,
+            result: Some(result),
+            error: None,
+        },
+        Err(error) => RpcOutput::Response {
+            id,
+            ok: false,
+            result: None,
+            error: Some(error),
+        },
+    }
+}
+
 fn main() {
     codex_launch::launch_if_requested();
     let stdin = io::stdin();
@@ -3167,32 +3184,32 @@ fn main() {
         let output = match request {
             Ok(request) => {
                 let id = request.id.clone();
-                let result =
+                let result = if request.command == "ai_cancel_turn" {
+                    let started = backend.lock().unwrap().ai.start_cancel_turn(&request.args);
+                    match started {
+                        // Stopping Codex can take seconds. Keep saving notes and
+                        // answering other requests in the meantime.
+                        Ok(cancellation) if cancellation.waits_for_turn() => {
+                            thread::spawn(move || {
+                                let output = rpc_response(id, cancellation.finish());
+                                if let Err(error) = write_output(&output) {
+                                    eprintln!("Failed to write response: {error}");
+                                }
+                            });
+                            continue;
+                        }
+                        Ok(cancellation) => cancellation.finish(),
+                        Err(error) => Err(error),
+                    }
+                } else {
                     backend
                         .lock()
                         .unwrap()
-                        .invoke(&request.command, request.args, &backend);
-                match result {
-                    Ok(result) => RpcOutput::Response {
-                        id,
-                        ok: true,
-                        result: Some(result),
-                        error: None,
-                    },
-                    Err(error) => RpcOutput::Response {
-                        id,
-                        ok: false,
-                        result: None,
-                        error: Some(error),
-                    },
-                }
+                        .invoke(&request.command, request.args, &backend)
+                };
+                rpc_response(id, result)
             }
-            Err(error) => RpcOutput::Response {
-                id: Value::Null,
-                ok: false,
-                result: None,
-                error: Some(format!("Invalid request: {error}")),
-            },
+            Err(error) => rpc_response(Value::Null, Err(format!("Invalid request: {error}"))),
         };
 
         if let Err(error) = write_output(&output) {

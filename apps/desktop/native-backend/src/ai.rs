@@ -1011,6 +1011,9 @@ struct AcpAuthHandshakeRequest {
 #[derive(Debug, Clone)]
 struct AcpSessionHandle {
     process_id: u64,
+    /// The actor ends turns from the agent's own state, and only acknowledges a
+    /// cancellation once the turn has stopped.
+    tracks_turns: bool,
     command_tx: tokio::sync::mpsc::UnboundedSender<AcpCommand>,
     prompt_capabilities: Arc<Mutex<AcpPromptCapabilities>>,
 }
@@ -1185,6 +1188,8 @@ enum AcpCommand {
         option_id: Option<String>,
         response_tx: mpsc::Sender<Result<(), String>>,
     },
+    /// The session is in the shared state and the UI has been told about it.
+    Registered,
     Shutdown {
         response_tx: mpsc::Sender<Result<(), String>>,
     },
@@ -1797,7 +1802,7 @@ impl NativeAi {
                 session: session.clone(),
                 vault_root,
                 additional_roots: normalized.kept,
-                runtime_handle: Some(handle),
+                runtime_handle: Some(handle.clone()),
                 active_turn_id: None,
             },
         );
@@ -1805,6 +1810,7 @@ impl NativeAi {
         drop(state);
 
         self.emit_session(AI_SESSION_CREATED_EVENT, &session);
+        handle.announce_registered();
         Ok(json!(session))
     }
 
@@ -1922,7 +1928,7 @@ impl NativeAi {
                 session: session.clone(),
                 vault_root,
                 additional_roots: normalized.kept,
-                runtime_handle: Some(handle),
+                runtime_handle: Some(handle.clone()),
                 active_turn_id: None,
             },
         );
@@ -1930,6 +1936,7 @@ impl NativeAi {
         drop(state);
 
         self.emit_session("ai://session-created", &session);
+        handle.announce_registered();
         Ok(json!(session))
     }
 
@@ -2251,7 +2258,9 @@ impl NativeAi {
         self.load_session(&json!({ "sessionId": session_id }))
     }
 
-    pub(crate) fn cancel_turn(&self, args: &Value) -> Result<Value, String> {
+    /// Sends the cancellation in RPC order. Codex acknowledges it once the turn
+    /// has stopped, so the caller must be able to wait without blocking other RPCs.
+    pub(crate) fn start_cancel_turn(&self, args: &Value) -> Result<TurnCancellation, String> {
         let session_id = required_string(args, &["sessionId", "session_id"])?;
         let child_handle = {
             let state = self.inner.lock().map_err(|e| e.to_string())?;
@@ -2282,18 +2291,49 @@ impl NativeAi {
             }
         };
         if let Some((handle, session)) = child_handle {
-            handle.cancel(session.runtime_session_id.as_deref().unwrap_or(&session_id))?;
-            self.cancel_user_input_waiters_for_session(&session_id);
-            self.cancel_url_elicitation_waiters_for_session(&session_id);
-            return Ok(json!(session));
+            let response = handle
+                .start_cancel(session.runtime_session_id.as_deref().unwrap_or(&session_id))?;
+            return Ok(TurnCancellation {
+                ai: self.clone(),
+                session_id,
+                child: Some(session),
+                handle: Some(handle),
+                response: Some(response),
+            });
         }
         self.cancel_user_input_waiters_for_session(&session_id);
         self.cancel_url_elicitation_waiters_for_session(&session_id);
+        let handle = self.session_handle(&session_id)?;
+        let response = handle
+            .as_ref()
+            .map(|handle| handle.start_cancel(&session_id))
+            .transpose()?;
+        Ok(TurnCancellation {
+            ai: self.clone(),
+            session_id,
+            child: None,
+            handle,
+            response,
+        })
+    }
+
+    fn finish_cancel_turn(&self, cancellation: TurnCancellation) -> Result<Value, String> {
+        let TurnCancellation {
+            session_id,
+            child,
+            handle,
+            response,
+            ..
+        } = cancellation;
         // The actor needs the session lock to process the idle notification
         // that acknowledges a Codex cancellation.
-        let handle = self.session_handle(&session_id)?;
-        if let Some(handle) = &handle {
-            handle.cancel(&session_id)?;
+        if let Some(response) = response {
+            AcpSessionHandle::wait(response).map_err(AcpRequestError::into_message)?;
+        }
+        if let Some(session) = child {
+            self.cancel_user_input_waiters_for_session(&session_id);
+            self.cancel_url_elicitation_waiters_for_session(&session_id);
+            return Ok(json!(session));
         }
         let session = {
             let mut state = self.inner.lock().map_err(|error| error.to_string())?;
@@ -2305,6 +2345,11 @@ impl NativeAi {
                 != handle.as_ref().map(|h| h.process_id)
             {
                 return Err("The AI session was replaced during cancellation.".into());
+            }
+            if handle.is_some_and(|handle| handle.tracks_turns) {
+                // The actor already recorded the end of the turn. Another one may
+                // have started since, so do not report this session as idle.
+                return Ok(json!(managed.session));
             }
             managed.session.status = AiSessionStatus::Idle;
             managed.session.clone()
@@ -3019,6 +3064,27 @@ fn resolve_managed_attachment_inputs(
     Ok(())
 }
 
+/// A cancellation already sent to the runtime but not yet acknowledged.
+pub(crate) struct TurnCancellation {
+    ai: NativeAi,
+    session_id: String,
+    child: Option<AiSession>,
+    handle: Option<AcpSessionHandle>,
+    response: Option<mpsc::Receiver<Result<(), String>>>,
+}
+
+impl TurnCancellation {
+    pub(crate) fn waits_for_turn(&self) -> bool {
+        self.handle
+            .as_ref()
+            .is_some_and(|handle| handle.tracks_turns)
+    }
+
+    pub(crate) fn finish(self) -> Result<Value, String> {
+        self.ai.clone().finish_cancel_turn(self)
+    }
+}
+
 struct CreatedAcpSession {
     session: AiSession,
     handle: AcpSessionHandle,
@@ -3129,14 +3195,30 @@ impl AcpSessionHandle {
         &self,
         build: impl FnOnce(mpsc::Sender<Result<T, String>>) -> AcpCommand,
     ) -> Result<T, AcpRequestError> {
+        Self::wait(self.send(build)?)
+    }
+
+    fn send<T>(
+        &self,
+        build: impl FnOnce(mpsc::Sender<Result<T, String>>) -> AcpCommand,
+    ) -> Result<mpsc::Receiver<Result<T, String>>, AcpRequestError> {
         let (response_tx, response_rx) = mpsc::channel();
         self.command_tx
             .send(build(response_tx))
             .map_err(|_| AcpRequestError::CommandChannelClosed)?;
-        response_rx
+        Ok(response_rx)
+    }
+
+    fn wait<T>(response: mpsc::Receiver<Result<T, String>>) -> Result<T, AcpRequestError> {
+        response
             .recv()
             .map_err(|_| AcpRequestError::ResponseChannelClosed)?
             .map_err(AcpRequestError::Remote)
+    }
+
+    fn announce_registered(&self) {
+        // A closed actor already reported its own disconnection.
+        let _ = self.command_tx.send(AcpCommand::Registered);
     }
 
     fn prompt_capabilities(&self) -> AcpPromptCapabilities {
@@ -3178,8 +3260,8 @@ impl AcpSessionHandle {
         .map_err(AcpRequestError::into_message)
     }
 
-    fn cancel(&self, session_id: &str) -> Result<(), String> {
-        self.request(|response_tx| AcpCommand::Cancel {
+    fn start_cancel(&self, session_id: &str) -> Result<mpsc::Receiver<Result<(), String>>, String> {
+        self.send(|response_tx| AcpCommand::Cancel {
             session_id: session_id.to_string(),
             response_tx,
         })
@@ -4450,6 +4532,8 @@ impl NativeAcpClient {
             self.tool_diffs.register_session_cwd(&id, cwd);
         }
         let state = update.state.as_opt_ref().flatten();
+        let mut failure = None;
+        let mut turn_ended = false;
         let snapshot = {
             let Ok(mut inner) = self.session_state.lock() else {
                 return;
@@ -4464,6 +4548,9 @@ impl NativeAcpClient {
             if let Some(caps) = update.capabilities.as_opt_ref() {
                 session.can_cancel_subagent = caps.is_some_and(|caps| caps.cancel.is_some());
             }
+            // The parent and the child both report the same transition.
+            let was_idle = session.subagent_state.as_deref() == Some("idle");
+            let had_failed = session.subagent_stop_reason.as_deref() == Some("error");
             if update.state.as_opt_ref().is_some() {
                 session.subagent_background_count = background_count;
                 session.subagent_state = None;
@@ -4474,11 +4561,16 @@ impl NativeAcpClient {
                         StateUpdate::Running(_) => "running",
                         StateUpdate::RequiresAction(_) => "requires_action",
                         StateUpdate::Idle(idle) => {
-                            if idle.stop_reason.is_some() {
-                                session.subagent_stop_reason = serde_json::to_value(idle)
-                                    .ok()
-                                    .and_then(|v| v["stopReason"].as_str().map(str::to_owned));
+                            let idle = json!(idle);
+                            if let Some(reason) = idle["stopReason"].as_str() {
+                                if reason == "error" && !(was_idle && had_failed) {
+                                    failure = Some(turn_failure_message(&idle));
+                                }
+                                session.subagent_stop_reason = Some(reason.to_owned());
                             }
+                            // A later idle snapshot must not clear a reported failure.
+                            turn_ended =
+                                failure.is_some() || session.status != AiSessionStatus::Error;
                             "idle"
                         }
                         _ => "unknown",
@@ -4493,8 +4585,22 @@ impl NativeAcpClient {
             Some(StateUpdate::Running(_) | StateUpdate::RequiresAction(_)) => {
                 self.begin_session_turn(&id, None)
             }
-            Some(StateUpdate::Idle(_)) => self.end_session_turn(&id, None),
+            Some(StateUpdate::Idle(_)) if turn_ended => self.end_session_turn(&id, None),
             _ => {}
+        }
+        if let Some(message) = failure {
+            if let Ok(mut inner) = self.session_state.lock() {
+                if let Some(managed) = inner.sessions.get_mut(&id) {
+                    managed.session.status = AiSessionStatus::Error;
+                }
+            }
+            self.emit(
+                AI_SESSION_ERROR_EVENT,
+                AiSessionErrorPayload {
+                    session_id: Some(id),
+                    message,
+                },
+            );
         }
     }
 
@@ -4801,6 +4907,7 @@ fn start_acp_session(
     let (created_tx, created_rx) = mpsc::channel();
     let handle = AcpSessionHandle {
         process_id: ACP_PROCESS_COUNTER.fetch_add(1, Ordering::Relaxed),
+        tracks_turns: spec.runtime_id == CODEX_RUNTIME_ID && codex_v2::is_packaged(&spec.args),
         command_tx: command_tx.clone(),
         prompt_capabilities: Arc::clone(&context.prompt_capabilities),
     };
@@ -4909,6 +5016,14 @@ async fn send_acp_authenticate_request(
     }
     connection.send_request(request).block_task().await?;
     Ok(())
+}
+
+fn turn_failure_message(idle: &Value) -> String {
+    idle["error"]["message"]
+        .as_str()
+        .filter(|message| !message.trim().is_empty())
+        .unwrap_or("Codex failed to complete the turn.")
+        .to_owned()
 }
 
 // Keep persisted method names stable and accept custom adapters with the legacy IDs.
@@ -6015,6 +6130,8 @@ async fn handle_acp_command(
             let result = resolve_permission_waiter(permission_waiters, &request_id, option_id);
             let _ = response_tx.send(result);
         }
+        // Only the Codex v2 actor holds updates back until registration.
+        AcpCommand::Registered => {}
         AcpCommand::Shutdown { response_tx } => {
             let _ = response_tx.send(Err(
                 "ACP shutdown must be handled by the runtime actor.".to_string()
@@ -12122,11 +12239,13 @@ mod tests {
         let (second_tx, mut second_rx) = tokio::sync::mpsc::unbounded_channel();
         let first_handle = AcpSessionHandle {
             process_id: 41,
+            tracks_turns: false,
             command_tx: first_tx,
             prompt_capabilities: Arc::new(Mutex::new(AcpPromptCapabilities::default())),
         };
         let second_handle = AcpSessionHandle {
             process_id: 42,
+            tracks_turns: false,
             command_tx: second_tx,
             prompt_capabilities: Arc::new(Mutex::new(AcpPromptCapabilities::default())),
         };
@@ -12186,6 +12305,7 @@ mod tests {
         let (command_tx, mut command_rx) = tokio::sync::mpsc::unbounded_channel();
         let handle = AcpSessionHandle {
             process_id: 91,
+            tracks_turns: false,
             command_tx,
             prompt_capabilities: Arc::new(Mutex::new(AcpPromptCapabilities::default())),
         };
@@ -12231,6 +12351,7 @@ mod tests {
         drop(command_rx);
         let handle = AcpSessionHandle {
             process_id: 73,
+            tracks_turns: false,
             command_tx,
             prompt_capabilities: Arc::new(Mutex::new(AcpPromptCapabilities::default())),
         };
@@ -12288,6 +12409,7 @@ mod tests {
         drop(command_rx);
         let handle = AcpSessionHandle {
             process_id: 1,
+            tracks_turns: false,
             command_tx,
             prompt_capabilities: Arc::new(Mutex::new(AcpPromptCapabilities::default())),
         };
@@ -12303,6 +12425,7 @@ mod tests {
         let (command_tx, mut command_rx) = tokio::sync::mpsc::unbounded_channel();
         let handle = AcpSessionHandle {
             process_id: 1,
+            tracks_turns: false,
             command_tx,
             prompt_capabilities: Arc::new(Mutex::new(AcpPromptCapabilities::default())),
         };
@@ -13112,6 +13235,201 @@ mod tests {
         assert!(!snapshot("left").can_cancel_subagent);
         assert!(snapshot("left").closed_at.is_none());
         assert_eq!(rx.try_iter().filter(|e| matches!(e, RpcOutput::Event{event_name,..} if event_name==AI_MESSAGE_DELTA_EVENT)).count(),2);
+    }
+
+    fn v2_notify(turns: &codex_v2::Turns, client: &NativeAcpClient, id: &str, update: Value) {
+        let notification = serde_json::from_value(json!({"sessionId":id,"update":update})).unwrap();
+        run_client_future(turns.notify(client, notification)).unwrap();
+    }
+
+    fn event_names(rx: &mpsc::Receiver<RpcOutput>) -> Vec<(String, Value)> {
+        rx.try_iter()
+            .filter_map(|output| match output {
+                RpcOutput::Event {
+                    event_name,
+                    payload,
+                } => Some((event_name, payload)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn completed_turns(events: &[(String, Value)]) -> usize {
+        events
+            .iter()
+            .filter(|(name, payload)| {
+                name == AI_MESSAGE_COMPLETED_EVENT && payload["turn_complete"] == true
+            })
+            .count()
+    }
+
+    fn v2_text(text: &str) -> Value {
+        json!({"sessionUpdate":"agent_message_chunk","messageId":"m",
+            "content":{"type":"text","text":text}})
+    }
+
+    #[test]
+    fn v2_turns_started_by_codex_open_and_close_like_prompted_ones() {
+        let (tx, rx) = mpsc::channel();
+        let state = Arc::new(Mutex::new(NativeAiInner::default()));
+        insert_test_managed_session(&state, CODEX_RUNTIME_ID, "root");
+        let client = test_client_with_state(tx, Arc::clone(&state));
+        let turns = codex_v2::Turns::default();
+        let status = || {
+            state.lock().unwrap().sessions["root"]
+                .session
+                .status
+                .clone()
+        };
+        let mut messages = HashSet::new();
+        // The adapter reports "unknown" when it loses the App Server.
+        for end in [
+            json!({"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}),
+            json!({"sessionUpdate":"state_update","state":"unknown"}),
+        ] {
+            let running = json!({"sessionUpdate":"state_update","state":"running"});
+            v2_notify(&turns, &client, "root", running);
+            assert_eq!(status(), AiSessionStatus::Streaming);
+            v2_notify(&turns, &client, "root", v2_text("goal progress"));
+            v2_notify(&turns, &client, "root", end);
+            assert_eq!(status(), AiSessionStatus::Idle);
+            let events = event_names(&rx);
+            assert_eq!(completed_turns(&events), 1);
+            for (name, payload) in events {
+                if name == AI_MESSAGE_DELTA_EVENT {
+                    messages.insert(payload["message_id"].to_string());
+                }
+            }
+        }
+        assert_eq!(messages.len(), 2);
+
+        let notice = json!({"sessionUpdate":"notice","title":"Heads up","severity":"info"});
+        v2_notify(&turns, &client, "root", notice);
+        let events = event_names(&rx);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, AI_STATUS_EVENT);
+        assert_eq!(events[0].1["title"], "Heads up");
+        assert_eq!(status(), AiSessionStatus::Idle);
+    }
+
+    #[test]
+    fn v2_background_snapshot_does_not_complete_a_prompt() {
+        let (tx, rx) = mpsc::channel();
+        let state = Arc::new(Mutex::new(NativeAiInner::default()));
+        insert_test_managed_session(&state, CODEX_RUNTIME_ID, "root");
+        let client = test_client_with_state(tx, Arc::clone(&state));
+        let turns = codex_v2::Turns::default();
+        let running = json!({"sessionUpdate":"state_update","state":"running"});
+        v2_notify(&turns, &client, "root", running);
+        // A prompt can take over a turn that Codex started on its own.
+        assert!(turns.begin_prompted(&client, "root").is_some());
+        assert!(turns.begin_prompted(&client, "root").is_none());
+        let snapshot = json!({"sessionUpdate":"state_update","state":"idle","background":[]});
+        v2_notify(&turns, &client, "root", snapshot);
+        v2_notify(&turns, &client, "root", v2_text("answer"));
+        assert_eq!(completed_turns(&event_names(&rx)), 0);
+        v2_notify(
+            &turns,
+            &client,
+            "root",
+            json!({"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}),
+        );
+        assert_eq!(completed_turns(&event_names(&rx)), 1);
+    }
+
+    #[test]
+    fn v2_updates_wait_until_the_session_is_registered() {
+        let (tx, rx) = mpsc::channel();
+        let state = Arc::new(Mutex::new(NativeAiInner::default()));
+        let client = test_client_with_state(tx, Arc::clone(&state));
+        let mut turns = codex_v2::Turns::default();
+        turns.held = tokio::sync::Mutex::new(Some(Vec::new()));
+        for activity in ["running", "idle"] {
+            v2_notify(
+                &turns,
+                &client,
+                "root",
+                json!({"sessionUpdate":"subagent_update","sessionId":activity,
+                    "state":{"state":activity},"capabilities":{"cancel":{}}}),
+            );
+        }
+        assert!(event_names(&rx).is_empty());
+        insert_test_managed_session(&state, CODEX_RUNTIME_ID, "root");
+        run_client_future(turns.session_registered(&client));
+        let state = state.lock().unwrap();
+        for child in ["running", "idle"] {
+            let session = &state.sessions[child].session;
+            assert_eq!(session.parent_session_id.as_deref(), Some("root"));
+            assert_eq!(session.subagent_state.as_deref(), Some(child));
+            assert!(session.can_cancel_subagent);
+        }
+    }
+
+    #[test]
+    fn v2_child_failure_is_reported_once_and_cleared_by_new_work() {
+        let (tx, rx) = mpsc::channel();
+        let state = Arc::new(Mutex::new(NativeAiInner::default()));
+        insert_test_managed_session(&state, CODEX_RUNTIME_ID, "root");
+        let client = test_client_with_state(tx, Arc::clone(&state));
+        let turns = codex_v2::Turns::default();
+        let status = || state.lock().unwrap().sessions["kid"].session.status.clone();
+        let announce = |state: Value| {
+            let update = json!({"sessionUpdate":"subagent_update","sessionId":"kid","state":state});
+            v2_notify(&turns, &client, "root", update);
+        };
+        let failure = json!({"state":"idle","stopReason":"error",
+            "error":{"code":-32603,"message":"Model unavailable"}});
+        announce(json!({"state":"running"}));
+        announce(failure.clone());
+        // The child repeats the transition, and snapshots omit its reason.
+        let mut repeated = failure;
+        repeated["sessionUpdate"] = json!("state_update");
+        v2_notify(&turns, &client, "kid", repeated);
+        announce(json!({"state":"idle","background":[]}));
+        assert_eq!(status(), AiSessionStatus::Error);
+        let errors: Vec<_> = event_names(&rx)
+            .into_iter()
+            .filter(|(name, _)| name == AI_SESSION_ERROR_EVENT)
+            .collect();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].1["session_id"], "kid");
+        assert_eq!(errors[0].1["message"], "Model unavailable");
+        announce(json!({"state":"running"}));
+        assert_eq!(status(), AiSessionStatus::Streaming);
+        announce(json!({"state":"idle","stopReason":"end_turn"}));
+        assert_eq!(status(), AiSessionStatus::Idle);
+    }
+
+    #[test]
+    fn cancelling_codex_does_not_wait_before_other_requests_or_hide_the_next_turn() {
+        let (tx, _rx) = mpsc::channel();
+        let ai = NativeAi::new(tx);
+        insert_test_managed_session(&ai.inner, CODEX_RUNTIME_ID, "root");
+        let (command_tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let set_status = |status: AiSessionStatus| {
+            let mut state = ai.inner.lock().unwrap();
+            let managed = state.sessions.get_mut("root").unwrap();
+            managed.session.status = status;
+            managed.runtime_handle = Some(AcpSessionHandle {
+                process_id: 1,
+                tracks_turns: true,
+                command_tx: command_tx.clone(),
+                prompt_capabilities: Default::default(),
+            });
+        };
+        set_status(AiSessionStatus::Streaming);
+        let args = json!({"sessionId":"root"});
+        let cancellation = ai.start_cancel_turn(&args).unwrap();
+        assert!(cancellation.waits_for_turn());
+        // The runtime has not answered yet and the session is still available.
+        let Some(AcpCommand::Cancel { response_tx, .. }) = commands.blocking_recv() else {
+            panic!("expected a cancellation");
+        };
+        assert_eq!(ai.load_session(&args).unwrap()["status"], "streaming");
+        // Another turn begins before the waiting thread gets to run.
+        response_tx.send(Ok(())).unwrap();
+        assert_eq!(cancellation.finish().unwrap()["status"], "streaming");
+        assert_eq!(ai.load_session(&args).unwrap()["status"], "streaming");
     }
 
     #[test]

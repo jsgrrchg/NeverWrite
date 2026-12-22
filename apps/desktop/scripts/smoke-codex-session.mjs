@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import os from "node:os";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { removeSmokeTempDirectory } from "./packaged-sidecar-isolation.mjs";
 import { SidecarClient } from "./smoke-electron-ai-runtime.mjs";
 import { startResponsesMock } from "./smoke-packaged-sidecar.mjs";
 
@@ -42,6 +43,8 @@ try {
         `model = "test-gpt-5.1-codex"
 model_provider = "smoke"
 cli_auth_credentials_store = "file"
+[features]
+plugins = false
 [features.code_mode]
 enabled = true
 [model_providers.smoke]
@@ -189,6 +192,28 @@ wire_api = "responses"
     assert.equal(await loadStatus(), "error");
     await runTurn(resumed.session_id, "Retry after the provider failure");
     assert.equal(await loadStatus(), "idle");
+
+    // Codex continues a goal in turns that no prompt owns. Each one must finish.
+    const goalCursor = client.eventCursor();
+    await client.invoke("ai_send_message", {
+        sessionId: resumed.session_id,
+        content: "/goal Finish the test",
+        attachments: [],
+    });
+    const goalTurns = new Set();
+    await client.waitEventAfter(
+        goalCursor,
+        (event) => {
+            if (event.eventName === "ai://message-completed" &&
+                event.payload.session_id === resumed.session_id && event.payload.turn_complete)
+                goalTurns.add(event.payload.message_id);
+            return goalTurns.size >= 3;
+        },
+        "Codex goal continuations",
+        15000,
+    );
+    await client.invoke("ai_cancel_turn", { sessionId: resumed.session_id });
+    assert.equal(await loadStatus(), "idle");
     await client.invoke("ai_delete_runtime_session", {
         sessionId: resumed.session_id,
     });
@@ -218,5 +243,5 @@ wire_api = "responses"
 } finally {
     client?.dispose();
     await mock.close();
-    await fs.rm(root, { recursive: true, force: true, maxRetries: 5 });
+    await removeSmokeTempDirectory(root);
 }

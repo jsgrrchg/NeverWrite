@@ -3,7 +3,7 @@
 use super::*;
 use agent_client_protocol::{
     v2::{self, schema as wire},
-    Error, Result as AcpResult,
+    Error, ErrorCode, Result as AcpResult,
 };
 type Connection = v2::ConnectionTo<Agent>;
 
@@ -168,14 +168,71 @@ pub(super) struct Turns {
     pending: Mutex<HashMap<String, PendingTurn>>,
     replaying: Option<String>,
     prompts: codex_prompts::Prompts,
+    // Updates that arrived before the session was registered. Without its
+    // parent, a child or a turn resumed by Codex would be dropped.
+    pub(super) held: tokio::sync::Mutex<Option<Vec<wire::UpdateSessionNotification>>>,
+    registered: tokio::sync::watch::Sender<bool>,
 }
 
 struct PendingTurn {
     message: String,
+    /// False for turns Codex starts on its own, such as goal continuations.
+    prompted: bool,
     finished: tokio::sync::watch::Sender<()>,
 }
 
+impl PendingTurn {
+    fn new(message: String, prompted: bool) -> Self {
+        Self {
+            message,
+            prompted,
+            finished: tokio::sync::watch::Sender::new(()),
+        }
+    }
+}
+
 impl Turns {
+    fn prompted(&self, id: &str) -> Option<bool> {
+        let pending = self.pending.lock().unwrap();
+        pending.get(id).map(|turn| turn.prompted)
+    }
+
+    fn begin_unprompted(&self, client: &NativeAcpClient, id: &str) {
+        if self.prompted(id).is_some() || !client.is_root_session(id) {
+            return;
+        }
+        let turn = PendingTurn::new(client.begin_message(id), false);
+        self.pending.lock().unwrap().insert(id.to_owned(), turn);
+        client.begin_session_turn(id, None);
+    }
+
+    /// Returns the new turn's message, or None while another prompt is running.
+    pub(super) fn begin_prompted(&self, client: &NativeAcpClient, id: &str) -> Option<String> {
+        match self.prompted(id) {
+            Some(true) => return None,
+            // Codex now reports a single idle, after the prompt completes.
+            Some(false) => client.end_text_streams_before_activity(id),
+            None => {}
+        }
+        let message = client.begin_message(id);
+        let turn = PendingTurn::new(message.clone(), true);
+        let replaced = self.pending.lock().unwrap().insert(id.to_owned(), turn);
+        if let Some(turn) = replaced {
+            let _ = turn.finished.send(());
+        }
+        Some(message)
+    }
+
+    pub(super) async fn session_registered(&self, client: &NativeAcpClient) {
+        // Keep the lock while replaying so newer updates stay behind older ones.
+        let mut held = self.held.lock().await;
+        for notification in held.take().unwrap_or_default() {
+            // The connection also skips updates it cannot decode.
+            let _ = self.apply(client, notification).await;
+        }
+        self.registered.send_replace(true);
+    }
+
     fn finish(
         &self,
         client: &NativeAcpClient,
@@ -259,6 +316,19 @@ impl Turns {
         client: &NativeAcpClient,
         notification: wire::UpdateSessionNotification,
     ) -> AcpResult<()> {
+        let mut held = self.held.lock().await;
+        if let Some(held) = held.as_mut() {
+            held.push(notification);
+            return Ok(());
+        }
+        self.apply(client, notification).await
+    }
+
+    async fn apply(
+        &self,
+        client: &NativeAcpClient,
+        notification: wire::UpdateSessionNotification,
+    ) -> AcpResult<()> {
         let mut payload = json!(notification);
         let id = notification.session_id.0.to_string();
         let update = &mut payload["update"];
@@ -295,15 +365,24 @@ impl Turns {
                         decode(json!({"sessionId":id, "state":update}))?,
                         background,
                     );
-                } else if update["state"] == "idle" {
-                    let error = (update["stopReason"] == "error").then(|| {
-                        update["error"]["message"]
-                            .as_str()
-                            .filter(|message| !message.trim().is_empty())
-                            .unwrap_or("Codex failed to complete the turn.")
-                            .to_owned()
-                    });
-                    self.finish(client, &id, None, error);
+                    return Ok(());
+                }
+                match update["state"].as_str() {
+                    Some("running" | "requires_action") => self.begin_unprompted(client, &id),
+                    // Snapshots, sent when background work changes, have no stop
+                    // reason. They can precede the turn of a prompt just sent.
+                    Some("idle")
+                        if update["stopReason"].is_null() && self.prompted(&id) == Some(true) => {}
+                    Some("idle") => {
+                        let error =
+                            (update["stopReason"] == "error").then(|| turn_failure_message(update));
+                        self.finish(client, &id, None, error);
+                    }
+                    // Codex lost track of a turn that no prompt will complete.
+                    Some("unknown") if self.prompted(&id) == Some(false) => {
+                        self.finish(client, &id, None, None);
+                    }
+                    _ => {}
                 }
                 return Ok(());
             }
@@ -348,7 +427,25 @@ impl Turns {
             }
             Some("notice") => {
                 let title = update["title"].as_str().unwrap_or("Codex");
-                let text = update["description"].as_str().map_or_else(
+                let description = update["description"].as_str();
+                if client.is_root_session(&id) && self.prompted(&id).is_none() {
+                    // Codex also warns while a chat opens. Without a turn to
+                    // complete it, a message would leave the chat streaming.
+                    let payload = AiStatusEventPayload {
+                        session_id: id.clone(),
+                        event_id: client.next_message_id(&id, "notice"),
+                        kind: "notice".to_string(),
+                        status: "completed".to_string(),
+                        title: title.to_string(),
+                        started_at_ms: None,
+                        detail: description.map(ToString::to_string),
+                        emphasis: update["severity"].as_str().unwrap_or("info").to_string(),
+                        tool_action: None,
+                    };
+                    client.emit(AI_STATUS_EVENT, payload);
+                    return Ok(());
+                }
+                let text = description.map_or_else(
                     || title.to_string(),
                     |description| format!("{title}\n{description}"),
                 );
@@ -412,6 +509,7 @@ pub(super) async fn run(
             AcpSessionStartMode::Load { session_id, .. } => Some(session_id.clone()),
             _ => None,
         },
+        held: tokio::sync::Mutex::new(Some(Vec::new())),
         ..Default::default()
     });
     let builder =
@@ -421,9 +519,13 @@ pub(super) async fn run(
             .on_receive_request(
                 {
                     let c = client.clone();
+                    let turns = turns.clone();
                     async move |req: wire::RequestPermissionRequest, responder, cx: Connection| {
                         let c = c.clone();
+                        let mut registered = turns.registered.subscribe();
                         cx.spawn(async move {
+                            // The UI ignores requests from sessions it does not know.
+                            let _ = registered.wait_for(|registered| *registered).await;
                             let result = match permission(req) {
                                 Ok(request) => c.request_permission(request).await.and_then(|r| {
                                     decode::<wire::RequestPermissionResponse>(json!(r))
@@ -596,18 +698,10 @@ pub(super) async fn run(
                         continue;
                     }
                     let blocks = decode(json!(prompt))?;
-                    if turns.pending.lock().unwrap().contains_key(&session_id) {
+                    let Some(message) = turns.begin_prompted(&client, &session_id) else {
                         let _ = response_tx.send(Err("A Codex turn is already active".into()));
                         continue;
-                    }
-                    let message = client.begin_message(&session_id);
-                    turns.pending.lock().unwrap().insert(
-                        session_id.clone(),
-                        PendingTurn {
-                            message: message.clone(),
-                            finished: tokio::sync::watch::Sender::new(()),
-                        },
-                    );
+                    };
                     // Publish before acknowledging the command so cancel cannot overtake it.
                     let request =
                         cx.send_request(wire::PromptRequest::new(session_id.clone(), blocks));
@@ -615,7 +709,10 @@ pub(super) async fn run(
                     let c = client.clone();
                     tokio::spawn(async move {
                         if let Err(error) = request.block_task().await {
-                            turns.finish(&c, &session_id, Some(&message), Some(error.to_string()));
+                            // Stopping before Codex records the prompt is not a failure.
+                            let cancelled = error.code == ErrorCode::REQUEST_CANCELLED;
+                            let failure = (!cancelled).then(|| error.to_string());
+                            turns.finish(&c, &session_id, Some(&message), failure);
                         }
                     });
                     let _ = response_tx.send(Ok(()));
@@ -661,6 +758,7 @@ pub(super) async fn run(
                         option_id,
                     ));
                 }
+                Some(AcpCommand::Registered) => turns.session_registered(&client).await,
                 Some(AcpCommand::Shutdown { response_tx }) => {
                     let _ = response_tx.send(shutdown_acp_child(&mut child).await);
                     return Ok(());
