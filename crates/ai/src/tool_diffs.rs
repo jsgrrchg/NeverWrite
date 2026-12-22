@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use agent_client_protocol::v1::schema::{
@@ -22,11 +22,16 @@ const CLAUDE_CODE_STRUCTURED_PATCH_KEY: &str = "structuredPatch";
 const CLAUDE_CODE_FILE_PATH_KEY: &str = "filePath";
 const CLAUDE_NO_NEWLINE_MARKER: &str = "\\ No newline at end of file";
 
+// (session + tool call, display path). Each file is read at most once without
+// holding the shared state lock during disk I/O.
+type AddSnapshots = HashMap<(String, String), Arc<OnceLock<ExistingTextSnapshot>>>;
+
 #[derive(Debug, Clone, Default)]
 pub struct ToolDiffState {
     calls: Arc<Mutex<HashMap<String, ToolCall>>>,
     session_cwds: Arc<Mutex<HashMap<String, PathBuf>>>,
     write_diffs: Arc<Mutex<HashMap<String, Vec<AiFileDiffPayload>>>>,
+    add_snapshots: Arc<Mutex<AddSnapshots>>,
     /// Key: "session_id::display_path"; value: file content before agent writes.
     file_baselines: Arc<Mutex<HashMap<String, String>>>,
 }
@@ -117,11 +122,11 @@ impl ToolDiffState {
         tool_call: &ToolCall,
     ) -> Vec<AiFileDiffPayload> {
         let cwd = self.session_cwd(session_id);
-        // Published Codex ACP v1 reports one context fragment per update. Never
-        // pass those fragments to whole-file rollback as independent snapshots.
+        // Codex reports context fragments for edits and can overwrite files
+        // with Add File. Both require extra evidence for whole-file rollback.
         if tool_call.content.iter().any(|content| {
             matches!(content,
-            ToolCallContent::Diff(d) if is_update_fragment(d))
+            ToolCallContent::Diff(d) if is_update_fragment(d) || is_codex_add(d))
         }) {
             let mut diffs = collect_tool_call_diffs(tool_call, cwd.as_deref());
             let mut paths = HashSet::new();
@@ -129,10 +134,16 @@ impl ToolDiffState {
                 let ToolCallContent::Diff(diff) = item else {
                     continue;
                 };
+                let path = to_display_path(&diff.path, cwd.as_deref());
+                if is_codex_add(diff) {
+                    if let Some(payload) = diffs.iter_mut().find(|d| d.path == path) {
+                        self.resolve_codex_add(session_id, tool_call, cwd.as_deref(), payload);
+                    }
+                    continue;
+                }
                 if !is_update_fragment(diff) {
                     continue;
                 }
-                let path = to_display_path(&diff.path, cwd.as_deref());
                 if !paths.insert(path.clone()) {
                     continue;
                 }
@@ -206,9 +217,65 @@ impl ToolDiffState {
         actual
     }
 
+    fn resolve_codex_add(
+        &self,
+        session_id: &str,
+        call: &ToolCall,
+        cwd: Option<&Path>,
+        diff: &mut AiFileDiffPayload,
+    ) {
+        let Some(root) = cwd else { return };
+        let key = (
+            call_key(session_id, &call.tool_call_id.0),
+            diff.path.clone(),
+        );
+        let snapshot = {
+            let Ok(mut snapshots) = self.add_snapshots.lock() else {
+                return;
+            };
+            snapshots.entry(key).or_default().clone()
+        };
+        // Freeze the first observation for this tool. A completed patch alone
+        // cannot distinguish a creation from an overwrite.
+        let before = snapshot.get_or_init(|| {
+            if !matches!(
+                call.status,
+                ToolCallStatus::Pending | ToolCallStatus::InProgress
+            ) {
+                return ExistingTextSnapshot::Unavailable;
+            }
+            match read_add_snapshot(root, &diff.path) {
+                // An editor baseline contradicts a missing file. Never authorize
+                // deletion when the two observations disagree.
+                ExistingTextSnapshot::Missing
+                    if self.get_file_baseline(session_id, &diff.path).is_some() =>
+                {
+                    ExistingTextSnapshot::Unavailable
+                }
+                // Even in_progress can arrive after the write.
+                ExistingTextSnapshot::Text(text) if Some(&text) == diff.new_text.as_ref() => {
+                    ExistingTextSnapshot::Unavailable
+                }
+                snapshot => snapshot,
+            }
+        });
+        match before {
+            ExistingTextSnapshot::Missing => diff.reversible = true,
+            ExistingTextSnapshot::Text(text) => {
+                diff.kind = "update".into();
+                diff.old_text = Some(text.clone());
+                diff.reversible = true;
+            }
+            ExistingTextSnapshot::Unavailable => {}
+        }
+    }
+
     pub fn clear_session(&self, session_id: &str) {
         let prefix = format!("{session_id}::");
 
+        if let Ok(mut guard) = self.add_snapshots.lock() {
+            guard.retain(|(key, _), _| !key.starts_with(&prefix));
+        }
         if let Ok(mut guard) = self.calls.lock() {
             guard.retain(|key, _| !key.starts_with(&prefix));
         }
@@ -224,6 +291,9 @@ impl ToolDiffState {
     }
 
     pub fn clear_all(&self) {
+        if let Ok(mut guard) = self.add_snapshots.lock() {
+            guard.clear();
+        }
         if let Ok(mut guard) = self.calls.lock() {
             guard.clear();
         }
@@ -477,6 +547,7 @@ enum DiffCacheQuality {
     Anchored,
 }
 
+#[derive(Debug)]
 enum ExistingTextSnapshot {
     Missing,
     Text(String),
@@ -983,6 +1054,40 @@ fn to_display_path(file_path: &Path, cwd: Option<&Path>) -> String {
     file_path.to_string_lossy().to_string()
 }
 
+fn read_add_snapshot(root: &Path, path: &str) -> ExistingTextSnapshot {
+    let relative = Path::new(path);
+    if relative.components().any(|c| {
+        !matches!(
+            c,
+            std::path::Component::Normal(_) | std::path::Component::CurDir
+        )
+    }) {
+        return ExistingTextSnapshot::Unavailable;
+    }
+    let mut file = root.to_path_buf();
+    for component in relative.components() {
+        file.push(component);
+        match fs::symlink_metadata(&file) {
+            Ok(meta) if !meta.is_symlink() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return ExistingTextSnapshot::Missing
+            }
+            _ => return ExistingTextSnapshot::Unavailable,
+        }
+    }
+    if !file
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= 8 * 1024 * 1024)
+    {
+        return ExistingTextSnapshot::Unavailable;
+    }
+    // Never infer creation if the file disappears between stat and read.
+    match fs::read_to_string(file) {
+        Ok(text) => ExistingTextSnapshot::Text(text),
+        Err(_) => ExistingTextSnapshot::Unavailable,
+    }
+}
+
 fn read_existing_text_snapshot(path: &Path) -> ExistingTextSnapshot {
     match fs::read(path) {
         Ok(bytes) => match String::from_utf8(bytes) {
@@ -1125,6 +1230,14 @@ fn has_reliable_old_text(old_text: Option<&str>) -> bool {
     matches!(old_text, Some(text) if text != FILE_DELETED_PLACEHOLDER)
 }
 
+fn is_codex_add(diff: &Diff) -> bool {
+    diff.meta
+        .as_ref()
+        .and_then(|m| m.get("neverwriteCodexAdd"))
+        .and_then(|v| v.as_bool())
+        == Some(true)
+}
+
 fn is_update_fragment(diff: &Diff) -> bool {
     diff.meta
         .as_ref()
@@ -1201,6 +1314,7 @@ fn map_diff_payload(
         .map(|text| text != diff.new_text)
         .unwrap_or(!diff.new_text.is_empty());
     let reversible = !is_update_fragment(diff)
+        && !is_codex_add(diff)
         && match kind {
             "add" => true,
             "delete" | "update" => has_reliable_old_text(old_text),

@@ -2289,17 +2289,22 @@ impl NativeAi {
         }
         self.cancel_user_input_waiters_for_session(&session_id);
         self.cancel_url_elicitation_waiters_for_session(&session_id);
+        // The actor needs the session lock to process the idle notification
+        // that acknowledges a Codex cancellation.
+        let handle = self.session_handle(&session_id)?;
+        if let Some(handle) = &handle {
+            handle.cancel(&session_id)?;
+        }
         let session = {
-            let mut state = self
-                .inner
-                .lock()
-                .map_err(|error| format!("Internal AI state error: {error}"))?;
+            let mut state = self.inner.lock().map_err(|error| error.to_string())?;
             let managed = state
                 .sessions
                 .get_mut(&session_id)
                 .ok_or_else(|| format!("AI session not found: {session_id}"))?;
-            if let Some(handle) = managed.runtime_handle.clone() {
-                handle.cancel(&session_id)?;
+            if managed.runtime_handle.as_ref().map(|h| h.process_id)
+                != handle.as_ref().map(|h| h.process_id)
+            {
+                return Err("The AI session was replaced during cancellation.".into());
             }
             managed.session.status = AiSessionStatus::Idle;
             managed.session.clone()

@@ -119,7 +119,9 @@ fn normalize_tool(tool: &mut Value) {
             }
         }
         match op["operation"].as_str() {
-            Some("add") => blocks.push(json!({"type":"diff","path":path,"newText":new})),
+            // Codex accepts Add File even when the destination already exists.
+            Some("add") => blocks.push(json!({"type":"diff","path":path,"newText":new,
+                "_meta":{"neverwriteCodexAdd":true}})),
             Some("delete") => {
                 blocks.push(json!({"type":"diff","path":path,"oldText":old,"newText":""}))
             }
@@ -163,18 +165,92 @@ fn permission(request: wire::RequestPermissionRequest) -> AcpResult<RequestPermi
 #[derive(Default)]
 pub(super) struct Turns {
     // v2 acknowledges insertion before the turn ends. Only idle ends a turn.
-    pending: Mutex<HashMap<String, String>>,
+    pending: Mutex<HashMap<String, PendingTurn>>,
     replaying: Option<String>,
     prompts: codex_prompts::Prompts,
 }
 
+struct PendingTurn {
+    message: String,
+    finished: tokio::sync::watch::Sender<()>,
+}
+
 impl Turns {
-    fn finish(&self, client: &NativeAcpClient, id: &str) {
-        let message = self.pending.lock().unwrap().remove(id);
-        if let Some(message) = message {
+    fn finish(
+        &self,
+        client: &NativeAcpClient,
+        id: &str,
+        expected: Option<&str>,
+        error: Option<String>,
+    ) {
+        let turn = {
+            let mut pending = self.pending.lock().unwrap();
+            // A late rejection of an earlier request cannot end its successor.
+            if expected
+                .is_some_and(|message| pending.get(id).is_none_or(|turn| turn.message != message))
+            {
+                return;
+            }
+            pending.remove(id)
+        };
+        let Some(turn) = turn else { return };
+        if let Ok(mut state) = client.session_state.lock() {
+            if let Some(managed) = state.sessions.get_mut(id) {
+                managed.session.status = if error.is_some() {
+                    AiSessionStatus::Error
+                } else {
+                    AiSessionStatus::Idle
+                };
+            }
+        }
+        if let Some(message) = error {
+            // A successful turn completion removes the queued item and starts
+            // the next one. Close only the current text segment on failure.
+            client.end_text_streams_before_activity(id);
+            client.emit(
+                AI_SESSION_ERROR_EVENT,
+                AiSessionErrorPayload {
+                    session_id: Some(id.to_owned()),
+                    message,
+                },
+            );
+        } else {
             client.end_thinking(id);
             client.end_user_message(id);
-            client.complete_assistant_turn(id, &message);
+            client.complete_assistant_turn(id, &turn.message);
+        }
+        let _ = turn.finished.send(());
+    }
+
+    fn cancel(&self, cx: &Connection, id: String, response: mpsc::Sender<Result<(), String>>) {
+        let finished = self
+            .pending
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|turn| turn.finished.subscribe());
+        let result = cx
+            .send_notification(wire::CancelSessionNotification::new(id))
+            .map_err(|error| error.to_string());
+        match (result, finished) {
+            (Ok(()), Some(mut finished)) => {
+                // Keep servicing commands and permission requests until idle.
+                tokio::spawn(async move {
+                    let result =
+                        match tokio::time::timeout(Duration::from_secs(15), finished.changed())
+                            .await
+                        {
+                            Ok(Ok(())) => Ok(()),
+                            Ok(Err(_)) => Err("Codex disconnected during cancellation.".into()),
+                            Err(_) => Err("Timed out waiting for Codex to stop.".into()),
+                        };
+                    let _ = response.send(result);
+                });
+            }
+            // Children have no local prompt. Their own state controls the UI.
+            (result, _) => {
+                let _ = response.send(result);
+            }
         }
     }
 
@@ -220,7 +296,14 @@ impl Turns {
                         background,
                     );
                 } else if update["state"] == "idle" {
-                    self.finish(client, &id);
+                    let error = (update["stopReason"] == "error").then(|| {
+                        update["error"]["message"]
+                            .as_str()
+                            .filter(|message| !message.trim().is_empty())
+                            .unwrap_or("Codex failed to complete the turn.")
+                            .to_owned()
+                    });
+                    self.finish(client, &id, None, error);
                 }
                 return Ok(());
             }
@@ -518,25 +601,21 @@ pub(super) async fn run(
                         continue;
                     }
                     let message = client.begin_message(&session_id);
-                    turns
-                        .pending
-                        .lock()
-                        .unwrap()
-                        .insert(session_id.clone(), message);
-                    let req = wire::PromptRequest::new(session_id.clone(), blocks);
+                    turns.pending.lock().unwrap().insert(
+                        session_id.clone(),
+                        PendingTurn {
+                            message: message.clone(),
+                            finished: tokio::sync::watch::Sender::new(()),
+                        },
+                    );
+                    // Publish before acknowledging the command so cancel cannot overtake it.
+                    let request =
+                        cx.send_request(wire::PromptRequest::new(session_id.clone(), blocks));
                     let turns = turns.clone();
                     let c = client.clone();
-                    let connection = cx.clone();
                     tokio::spawn(async move {
-                        if let Err(error) = connection.send_request(req).block_task().await {
-                            turns.finish(&c, &session_id);
-                            c.emit(
-                                AI_SESSION_ERROR_EVENT,
-                                AiSessionErrorPayload {
-                                    session_id: Some(session_id),
-                                    message: error.to_string(),
-                                },
-                            );
+                        if let Err(error) = request.block_task().await {
+                            turns.finish(&c, &session_id, Some(&message), Some(error.to_string()));
                         }
                     });
                     let _ = response_tx.send(Ok(()));
@@ -569,10 +648,7 @@ pub(super) async fn run(
                     session_id,
                     response_tx,
                 }) => {
-                    let _ = response_tx.send(
-                        cx.send_notification(wire::CancelSessionNotification::new(session_id))
-                            .map_err(|e| e.to_string()),
-                    );
+                    turns.cancel(&cx, session_id, response_tx);
                 }
                 Some(AcpCommand::RespondPermission {
                     request_id,
@@ -648,6 +724,58 @@ mod tests {
         assert!(full[0].reversible);
         assert_eq!(full[0].new_text.as_deref(), Some("a\nB\nc\nD\ne\n"));
         assert_eq!(full[0].hunks.as_ref().unwrap().len(), 2);
+    }
+
+    fn add_call(id: &str, path: &str, status: &str) -> ToolCall {
+        let mut tool = json!({"toolCallId":id, "title":"Add file", "status":status, "content":[{
+            "type":"diff", "changes":[{"operation":"add","path":path}],
+            "patch":{"format":"git_patch","text":"diff --git a/note.md b/note.md\nnew file mode 100644\n--- /dev/null\n+++ b/note.md\n@@ -0,0 +1 @@\n+new\n"}
+        }]});
+        normalize_tool(&mut tool);
+        decode(tool).unwrap()
+    }
+
+    #[test]
+    fn add_file_preserves_the_pre_write_snapshot_for_each_path() {
+        let root = tempfile::tempdir().unwrap();
+        let state = ToolDiffState::default();
+        state.register_session_cwd("s", root.path().into());
+        let existing = root.path().join("existing.md");
+        std::fs::write(&existing, "original\n").unwrap();
+        let mut tool = add_call("edit", existing.to_str().unwrap(), "in_progress");
+        tool.content
+            .extend(add_call("edit", "fresh.md", "in_progress").content);
+        state.normalized_diffs_for_tool_call("s", &tool);
+        std::fs::write(existing, "new\n").unwrap();
+        std::fs::write(root.path().join("fresh.md"), "new\n").unwrap();
+        tool.status = ToolCallStatus::Completed;
+        let diffs = state.normalized_diffs_for_tool_call("s", &tool);
+        assert_eq!(diffs[0].kind, "update");
+        assert_eq!(diffs[0].old_text.as_deref(), Some("original\n"));
+        assert_eq!(diffs[0].new_text.as_deref(), Some("new\n"));
+        assert_eq!(diffs[1].kind, "add");
+        assert!(diffs[1].old_text.is_none());
+        assert!(diffs.iter().all(|d| d.reversible));
+    }
+
+    #[test]
+    fn late_or_unreadable_adds_never_authorize_deletion() {
+        let root = tempfile::tempdir().unwrap();
+        let state = ToolDiffState::default();
+        state.register_session_cwd("s", root.path().into());
+        std::fs::write(root.path().join("same.md"), "new\n").unwrap();
+        std::fs::write(root.path().join("binary"), [0xff]).unwrap();
+        state.register_file_baseline("s", "open.md", "unsaved".into());
+        for (path, status) in [
+            ("open.md", "in_progress"),
+            ("same.md", "in_progress"),
+            ("binary", "pending"),
+            ("../unknown", "pending"),
+            ("late.md", "completed"),
+        ] {
+            let tool = add_call("edit", path, status);
+            assert!(!state.normalized_diffs_for_tool_call("s", &tool)[0].reversible);
+        }
     }
 
     #[test]

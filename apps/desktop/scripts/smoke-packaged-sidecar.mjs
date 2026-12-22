@@ -175,7 +175,14 @@ function collectStringValues(value) {
     return [];
 }
 
-export async function startResponsesMock({ marker, expectedToolOutput, allowContinuation = false, expectImage = true, holdRequest }) {
+export async function startResponsesMock({
+    marker,
+    expectedToolOutput,
+    allowContinuation = false,
+    expectImage = true,
+    holdRequest,
+    rejectRequest,
+}) {
     const requests = [];
     const server = http.createServer(async (request, response) => {
         try {
@@ -203,6 +210,16 @@ export async function startResponsesMock({ marker, expectedToolOutput, allowCont
                 return;
             }
             requests.push(body);
+            if (rejectRequest?.(body)) {
+                response.writeHead(400, { "content-type": "application/json" });
+                response.end(JSON.stringify({
+                    error: {
+                        message: "Rejected test turn",
+                        type: "invalid_request_error",
+                    },
+                }));
+                return;
+            }
             if (holdRequest?.(body)) {
                 response.writeHead(200, { "content-type": "text/event-stream" });
                 response.write(formatSse([responseCreated("neverwrite-pending")]));

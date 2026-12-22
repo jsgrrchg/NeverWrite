@@ -11,8 +11,9 @@ const mock = await startResponsesMock({
     marker,
     expectImage: false,
     allowContinuation: true,
+    rejectRequest: (body) => JSON.stringify(body.input.at(-1)).includes("neverwrite-reject-turn"),
     holdRequest(body) {
-        if (!JSON.stringify(body.input).includes("neverwrite-hold-for-cancel"))
+        if (!JSON.stringify(body.input.at(-1)).includes("neverwrite-hold-for-cancel"))
             return false;
         pending.resolve();
         return true;
@@ -153,7 +154,10 @@ wire_api = "responses"
         ),
     ]);
     await client.invoke("ai_cancel_turn", { sessionId: resumed.session_id });
-    await client.waitEventAfter(
+    // Send immediately after the RPC returns, without waiting for a separate idle event.
+    const nextCursor = client.eventCursor();
+    await runTurn(resumed.session_id, "Continue immediately after stop");
+    const stopped = await client.waitEventAfter(
         cursor,
         (event) =>
             event.eventName === "ai://message-completed" &&
@@ -162,6 +166,29 @@ wire_api = "responses"
         "Codex cancellation",
         15000,
     );
+    await client.waitNoEventAfter(nextCursor, (event) => event === stopped, "late cancellation", 0);
+    const rejectionCursor = client.eventCursor();
+    await client.invoke("ai_send_message", {
+        sessionId: resumed.session_id,
+        content: "neverwrite-reject-turn",
+        attachments: [],
+    });
+    const rejection = await client.waitEventAfter(
+        rejectionCursor,
+        (event) =>
+            event.payload.session_id === resumed.session_id &&
+            (event.eventName === "ai://session-error" ||
+                (event.eventName === "ai://message-completed" && event.payload.turn_complete)),
+        "Codex provider failure",
+        15000,
+    );
+    assert.equal(rejection.eventName, "ai://session-error", JSON.stringify(rejection));
+    assert.match(rejection.payload.message, /Rejected test turn/);
+    const loadStatus = async () =>
+        (await client.invoke("ai_load_session", { sessionId: resumed.session_id })).status;
+    assert.equal(await loadStatus(), "error");
+    await runTurn(resumed.session_id, "Retry after the provider failure");
+    assert.equal(await loadStatus(), "idle");
     await client.invoke("ai_delete_runtime_session", {
         sessionId: resumed.session_id,
     });
