@@ -90,6 +90,10 @@ jobs:
         working-directory: apps/desktop
         run: npm ci
 
+      - name: Audit desktop dependencies
+        working-directory: apps/desktop
+        run: npm audit
+
       - name: Prepare and verify Claude runtime
         working-directory: apps/desktop
         run: |
