@@ -34,12 +34,39 @@ refactors, dependency updates, CI changes, and code cleanup do not belong here.
 
 ---
 
-## Unreleased
+## [0.8.17] - 2026-12-23
+
+### Added
+
+- Added Claude Opus 5.6 and Sonnet 5.6. The `opus` and `sonnet` aliases now resolve to these models, so chats that select an alias move to them automatically.
+- Added Claude's `/plugin` command.
+- Codex subagents now appear as nested conversations in the sidebar and in history. You can inspect their work and messages, open the parent chat, answer their permission requests, and stop an individual subagent when Codex allows it.
 
 ### Changed
 
-- Switched bundled Codex to the upstream ACP adapter `2.16.1` with Codex CLI `0.178.0`.
-- Codex child chats show delegated work and messages. Send new instructions through the parent chat. You can stop an individual child when Codex allows it.
+- Switched the bundled Codex runtime to the upstream ACP adapter `2.16.1` with Codex CLI `0.178.0`. Existing histories, custom executable paths, sign-in choices, and local slash commands remain supported.
+- Rejecting a Codex change is now unavailable when the original file content cannot be reliably reconstructed.
+- Updated the bundled Claude ACP runtime to `0.119.2`. Text written between tool calls now appears as part of the reply, MCP tool calls have readable titles, and Claude commands that do nothing in NeverWrite are hidden.
+- Claude now respects `ANTHROPIC_MODEL` from `settings.env` and remote managed settings, asks before actions that Auto mode cannot check, and starts Remote Control with the session when Claude Code requests it.
+- Claude sessions no longer start when Claude Code skips an invalid settings file; the error names the file and explains the problem.
+
+### Removed
+
+- Removed direct messaging to Codex subagents. Send new instructions through the parent chat.
+- Removed Claude's `/clear` command and the option to clear context when approving a plan.
+
+### Fixed
+
+- Fixed starting, resuming, signing in to, or stopping an AI agent holding back notes and other chats until it finished.
+- Fixed chats getting stuck after a restart when the saved conversation was still being created or could not be recovered. NeverWrite now opens a new chat in its place, and keeps saved chats when history cannot be read in full. Thanks to @SomSamantray.
+- Fixed Claude sessions failing to start because of an MCP server that Claude Code refuses.
+- Fixed Claude sign-in reporting for unusable subscriptions and refused requests.
+- Fixed launching an npm-installed Claude Code on Windows, orphaned Claude Code processes after overlapping session requests, and command output containing code blocks breaking out of its console block.
+
+### Security
+
+- Updated the CSV parser to prevent a crafted file from freezing the app.
+- Updated DOMPurify and other bundled libraries to address published security advisories.
 
 ## [0.8.16] - 2026-11-20
 
