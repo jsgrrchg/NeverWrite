@@ -1,6 +1,6 @@
 {
-  "version": "0.119.0",
-  "upstreamCommit": "53364f570a4905c79a848e12412c83263fb5b307",
+  "version": "0.119.2",
+  "upstreamCommit": "d3294c4ab1f44374d95a769142dd6f1eea9cfa53",
   "normalization": "Trim trailing whitespace on each line and terminate with one newline.",
   "runtimeFiles": {
     "dist/acp-client.js": "8e609bb71c20b858c77f0e9f90bb1319db8477b13f9f965f1a1e18524bf50881",
@@ -8,18 +8,18 @@
     "dist/adapter-command.js": "75bdd5a189521d1ea5ad3522af82af6a0818c8a0da5724260325ddfb145e5a93",
     "dist/agent-command.js": "8d49cc7d7835ddefdcc90875785cf839a820049b3d96d28fb4f835683538033a",
     "dist/air-extension.js": "729db864a1074861ed0e55ce2e944a0d5924477c153a6fc91d5f4137cf98c986",
-    "dist/async-tasks.js": "bac3ac1cc5ed444f189ac5763dccfcb6219410fe509d11212ab09b385bca227e",
+    "dist/async-tasks.js": "5cbd7717ae4b4203a47b22622182d4e6c50a9c9f1f8e50e927a8f68de353409f",
     "dist/auth-methods.js": "b0733dd5ec65835e41eba09af5822a6d9e7564e3928381b563a972fa3a7f61df",
     "dist/auth-status-reporter.js": "36b4236069613d392affc157d292ed6aaffcf16f9d0b0f5aab6eb076f21fb3be",
     "dist/auth-status.js": "08ace5226f49edc7fc6a2bcc07144ea4c223dc3906a1468937fea334ab949b73",
-    "dist/background-output.js": "7ef90434df2c388a643832d28abfc468b75c44506a461114f845882ce36a6df7",
+    "dist/background-output.js": "602b61a0191467b3b9f74a52211bbbdadc40c831ad5f833d938ed71ff3800f41",
     "dist/blob-resources.js": "05ebf4d5cf67d8a72b9efd9e0b53e094b4e2040b1983750400bc55ea7f5c82dd",
     "dist/claude-cli.js": "45a23cf91545232e1e5f641be80e3cce65da4313f9e7d043d320f774c64e1bfa",
     "dist/claude-code-commands.js": "a20658f46957c2ae5663a88791cb82e8e8e811c4292f683dc5a18af0e39b5935",
     "dist/client-system-prompt.js": "8f53a1fe64596baeefa9617005a9186bb0e256d3a6c90c1fb4fe38611e174656",
     "dist/context-compaction-meta.js": "072320ff55f285e36ddef677ba6328835c34ef9c5ed2afcd648cf066d3fbdae6",
     "dist/context-compaction.js": "ebd7e15526df0bbf00a1c50114cb9634d20190dd86c654107b130cf7ce1ad641",
-    "dist/context-window.js": "ed5087f53247f57b9678e677bc18481edf0e8861693d9d34f4d385e18afa69dd",
+    "dist/context-window.js": "bcefedbe258718008dc8d42d69fbab7fd64c97d461a89cd74e0083834dd83b2a",
     "dist/diff.js": "b157382d3e9774b514c6a66c123a0a97f5182dfec59796d6fedf20c881048a0d",
     "dist/elicitation.js": "24083acde4312349470e9d9fc35415c1a573cf267f914fcc097c70387f8029e9",
     "dist/exit-plan.js": "4dc3f7a0f7fa09227a911c00bcc098d5c6b4fb942c13f691b63338a0dc8d2308",
@@ -40,8 +40,8 @@
     "dist/message-filters.js": "d88fe46ae26bc0d8fbd941f9d9ee604d37e01901e24253a11a53e68c4a244983",
     "dist/model-list-refresh.js": "624e23db8b622a5bdb5a41973e84d31ed7bb79c8ce60d20196658d5d25508ce0",
     "dist/model-list.js": "85390ed312843ee758a15df2e862ef7c44d65c24839b98ecd9bf2c8b360e6401",
-    "dist/narration.js": "6ac30a4ad304a1fb0dc375ace9b6734c8d626893031e0f8e14e132b224ecc50d",
-    "dist/native-subagents.js": "9a34c2c86ac6fe7725bb1c8b7add59d637b3a77b32e8c092453f86ada187fdc6",
+    "dist/narration.js": "0e29509fd7c891d5cccda2d8dfdd7d15f6ca9622a04d64f869d622ba2bf11300",
+    "dist/native-subagents.js": "0a185733bcb30b8ffa701c1e4da89505b6c592e1a7828e586da5445999e501c6",
     "dist/new-session-meta.js": "8e609bb71c20b858c77f0e9f90bb1319db8477b13f9f965f1a1e18524bf50881",
     "dist/paths.js": "377bff7f2e0023b2984cbf48428f61a786f9b26ca5a8f73f1c21ec317047968b",
     "dist/permissions/effects.js": "c24282c93c73190ff4a94449cb9a31b9a3779526e55d13e13e42c2e3c3d5be99",
@@ -63,11 +63,11 @@
     "dist/quota-status.js": "e560ebc87aa5889f0b010882ae502bc61553bb302d499640af48b23f69e11296",
     "dist/remote-control.js": "d7a1cecd26447bf18fe7092e29ff4b3681f566868cecee9d00e8e4a3f4a96bc5",
     "dist/result-end.js": "66514fb99ac0aa29d281a80432cdd7cc2dbea343c0a51e0d3eb9f59b3dc13a17",
-    "dist/resumed-session.js": "8a3f5348eafea8abd1d3c5e93466d78de902402f42de2a2972ab345b37101bf1",
-    "dist/sdk-to-acp.js": "f17a97d9c784738e8f4cacce711a7659c18906665d17ed3af183bd0f7a0a5903",
+    "dist/resumed-session.js": "b8c1f68f091cc494f20967898216fceadee7cc8a33bf46a40914f9ccc0b76362",
+    "dist/sdk-to-acp.js": "982c8be3f8e5152f05248780c4db27c88b5bf6c747e3cdd55fd372368da86cae",
     "dist/serve.js": "29e1103a437d3afc9f144c45dfd320275dcdf75b6cc95599beb98a6d84aed8dc",
     "dist/session-config-ids.js": "12730c6761c5a7ed3a5f9f30dbe8fa0abb493f46802e86b9bfe6630b552babda",
-    "dist/session-config-options.js": "c84e1925c1f2fb8acf5d0e505dbfb0f8c6c6b9f686e000c1375c5a0e48bc81a2",
+    "dist/session-config-options.js": "b4f6d5bfb16d9a8c9f1dfe0a320a5bb13d1955fc065d406c3eca1876ef1f68a0",
     "dist/session-cursors.js": "7826b7559bf431908133c6d059616baecf9de4113c76e1c68c01924436c6ec04",
     "dist/session-effort.js": "a8daacd49aa0e95aada7ea3f6e6a773a023f7f7bcb590630d78ea90048559385",
     "dist/session-env.js": "3b21731ab61452b103baacdf1754999e57f0e9344696703323c8f4292e8b0864",
@@ -92,10 +92,10 @@
     "dist/session-index/worktrees.js": "3d3d2b68c32f36a5c122428cff26af7ec69e5bcdd67e499668bb0c0ff2d16ddf",
     "dist/session-list.js": "d137cc42b2cab2acf8e7ce0333799834e01916986208fd98196e437c3317f555",
     "dist/session-mode.js": "e7aac15096bd36553b0151f2659bf5435e855a690de02630b5d47dfb1ef27910",
-    "dist/session-model.js": "4fbfa068bfc68deaa7743f4baff57c568c6a1161caeedcdb7f0aed45c2efbee2",
+    "dist/session-model.js": "68766eb9afc1a58f085f4bd8e1b52dc8a4bda5678777b5fbd93b98dc67e45c12",
     "dist/session-notices.js": "23710dd32ac46d6a03257c94f7a0b69e62a70a07b3c02c121504734d9c2c7a1b",
     "dist/session-read.js": "14b6cb20c1231cf0f5952ec882977b12a71bae7c0de6e59c2a1ada9af0edb7c3",
-    "dist/session-rewind.js": "a11303ae9c312ef7a21143f31c2628184e6c1129e63810a2f08e8ed79e4c4e1c",
+    "dist/session-rewind.js": "7050e2035e9dc828216307bbbf7ba3d7c219229740fa5806e196fc80c5e64193",
     "dist/session-status.js": "294cf86696a32be5165687c126b5de42b9a6ff1659414ae7e760863111c6af7e",
     "dist/session-timing.js": "7bf1567850d05094c1313295efd404b5cceb90d4251c5357387b8841bca4819f",
     "dist/session-titles.js": "a71d283da0f9b2eb59c9dcf4d0886f38f96280337260551f2710e01f1676331b",
@@ -105,20 +105,20 @@
     "dist/slash-commands.js": "0072c404c6163abe50c5312269950ddbeed85fd48811a7ad008a067d6a641d44",
     "dist/startup-failure.js": "dd19a2309cf690fe960088133babb3461899df504d89f4847387a90520476754",
     "dist/steering-priority.js": "19f7dcb018bd710cb1a4417b1e1833f2fbba759835fedb3fc7299fcc8b3a22f5",
-    "dist/streamed-text.js": "aee21e31ef4afe0591cb2dc349053950a634a5097c55bf8e5b01c392661d16a9",
+    "dist/streamed-text.js": "ba62019f26f37498cf512c823efce11c32e00e523c8beb474794d13d930f317a",
     "dist/subagent-configuration.js": "0fbd59860a2163d5ab886f9041f6783193f9abed85f050035ae23e876660d188",
     "dist/subagent-history.js": "08140713107571cf9eca1892900da58d613c82663c77304ac1aef89c5d01e9eb",
-    "dist/subagent-replay.js": "b84507f53f05cadcfce364d332ffb8a08e26b4a1ee15504bbf8ef3c377252c52",
+    "dist/subagent-replay.js": "a807dbefbd00cc2f0788505e48eb7a2eefe04856fa2f557023b861e271b2704c",
     "dist/subagent-status.js": "8702a181d4df5e70cba09e675a63be8d9474cbfcad98e6c0b79f4b4fd723cb3a",
     "dist/task-notifications.js": "1bf641cbb8d955b1151f84c287767f28d013d5e1a9ea70579aa47ca21f10c4c0",
-    "dist/tool-calls/background.js": "80338917037cab308cf9ade78a38a96a74f01f4830785651651861b7e9a23d46",
+    "dist/tool-calls/background.js": "57570bbf5a45b3c34ab698bdc326684ebb95cbad241e57d3a2ffd3c1f67bd1ef",
     "dist/tool-calls/client-capabilities.js": "0627edfba307938fe0a0decb2a325c5fd02e77157aa1e18e56e370acacf19e4c",
     "dist/tool-calls/content.js": "9bd81540397bbaed6ddb3e82ff25bf229f6884ed64754bcc0196d87411ab8a7e",
     "dist/tool-calls/facts.js": "8e609bb71c20b858c77f0e9f90bb1319db8477b13f9f965f1a1e18524bf50881",
     "dist/tool-calls/field-tracker.js": "ece0de050b1af7561ad9145c95b996aca5db1df5953241dd3b6b15fb70d8a419",
-    "dist/tool-calls/renderer.js": "6c6fd7692e5bc1938d50a7883bba246a2f214f92280fbe19f0008f3e70b8152f",
-    "dist/tool-calls/reporters/agent.js": "bd77a36a83c680c1537dd91234e0cbe9f8f2837f806b6321a6994bf75b4327fc",
-    "dist/tool-calls/reporters/bash.js": "7d2c5e2ef0478af380a4a6692f6d503b8d11a130116503f779f2ed2cca5d9d97",
+    "dist/tool-calls/renderer.js": "9063f0dde23931ff31054ca33dd86a1c782179a4ace6a39e28570efab910cabc",
+    "dist/tool-calls/reporters/agent.js": "569fcf9b84ca311e469bd283e63e1ea19ad396b226beed09f84cd0d6ba359f24",
+    "dist/tool-calls/reporters/bash.js": "2a4b85ebca16318e7d3bd9d31980e7d28eb968aeffb720b05cadb74569699ba7",
     "dist/tool-calls/reporters/compaction.js": "6724c5b0ac51ea929f19dc61645a0433fb5b90ced5e45ea4a676ad4986a26454",
     "dist/tool-calls/reporters/file-edit.js": "894a4c8134aaf02bb440bc1998625b849fae4e0a63e5c812607992fc2188deec",
     "dist/tool-calls/reporters/index.js": "37a937b7704cbbccffd7fa8e38c3ccda90f61113b4bae9209262890b3fffaee8",
@@ -133,10 +133,10 @@
     "dist/transcript-branches.js": "50af6ba6a66ea09029172269eb32059f29b1aa6b3223c878cf9a3c846ffdf48a",
     "dist/usage-markdown.js": "6a85d8d1f68d25d954799827601b5af77e6601dde41f37711c7d0137a7c55ffd",
     "dist/utils.js": "98a27da0e933c49006025a6f60723ecaaf4db5137106b18c74a0c7204ea49bfa",
-    "dist/v1/acp-agent.js": "880eb5ae0d17ca946354fd16ca1d6b57a29a5df61049fadf964d9096b0445cdc",
+    "dist/v1/acp-agent.js": "4a9d96aad42c6a54d649528a167b6a78b90b78a38717e55396bd9c965ab072c6",
     "dist/v1/adapter-commands.js": "03a90e185a7fdfcdb6d27d53d75a8ce1e890378f1b77043a544f8abef7cc4fd8",
     "dist/v1/async-task-stop.js": "a0c20be7fe68973f18fff41ee399aa457137c564e7ad1862109e8d7a74a483d4",
-    "dist/v1/background-work.js": "6ff1f774018d5960a71f2d83a326df18c8e7759ee333250202e7e5e7c7ce61f2",
+    "dist/v1/background-work.js": "32d264a3c9e5ad02dee12b72c0c16ada1382ca93d77fd98c421d79881b178ec0",
     "dist/v1/client-connection.js": "3933125a78b85ded80307c94d8d2f9bbe92ad10d4f66eaa32f6dd90a7df270dc",
     "dist/v1/goal-extension.js": "01c9450f0899278217cdb4cda7d2e4fc92388071097400af1401146fabd0cd1b",
     "dist/v1/model-list-refresh.js": "acb383093906c7c939e24a3207ee46f6344240af374574b954ae5060a1da2fa4",
@@ -149,7 +149,7 @@
     "dist/v1/tool-calls/changed-meta-filter.js": "eb9ab3b811e56146a96a1ee23992ce975d56b6320723c57d02c71235b0982820",
     "dist/v1/turn-events.js": "8e609bb71c20b858c77f0e9f90bb1319db8477b13f9f965f1a1e18524bf50881",
     "dist/v2/adapter-commands.js": "1ba83f07f37d45e157ddad5b3fbee85eced05db36613e942d63f6b6fc52c92c8",
-    "dist/v2/agent.js": "89e2b054ffb690aad6f5f322235cfacff6b7bb43e92fabe9794986042dddafcc",
+    "dist/v2/agent.js": "da18911c4b0cbb32161476367db2429464834ce0a6caa5792b9e283d92081aba",
     "dist/v2/air.js": "03277c0a75b09b7c84638125bf196c774fa44c132e48ab041a021086c9e97d52",
     "dist/v2/auth.js": "8f5e2cdcaa9239e05d492ad8d48089db20552834bee6c6fd255fd07d3996ac4e",
     "dist/v2/background.js": "53518807a4d27d33208d3e9746bab7b17a33703937b69f42dccbd0a25205a73e",
@@ -165,19 +165,19 @@
     "dist/v2/prompt-keys.js": "fbef794899df8dc7083356f40ad2659fb6f17c84201feb25c653cd706eab2ae1",
     "dist/v2/prompt.js": "587f883a725b5a9a30d7cce0118e685049f3af92b86aeee391458c010f50b56f",
     "dist/v2/replay-hold.js": "c40fb1a8f1bc64b98c85e2f68c0d74e92a154fdd4734ec2b0e0e55c1eabd2336",
-    "dist/v2/reports.js": "643699a2f7b103f750b4f72ecbeb04afd4ad0ecafc96e8e60fab16e36b1b543a",
+    "dist/v2/reports.js": "f6f90fd57041056bccb63194e07966fd82652cc4207427c067fb5b834f0b0e1f",
     "dist/v2/restarts.js": "0247aa8095535524473fdf94b3bb9e34abb0674b39884557281046a70e85568c",
     "dist/v2/session-index.js": "a137ea1850157f9009dfd79ab7de83c7f815e2269f9d68f19bad586dffa0c54e",
     "dist/v2/session-read.js": "756e244fa8b912ed80b8340834dff06ae983d32b1751d5569b81f544bf75c080",
     "dist/v2/session-requests.js": "c757c6eef0c7614516a3f92e513db3e94c60b29260460dd3bbe188a986641397",
     "dist/v2/session-update.js": "ee76ffb85721d264ef7d966c7ce601a351e3f234f061872affbeb05725d7725c",
     "dist/v2/session.js": "57e389fdf540f0ecccc71d3ad4ae2434788b6b0aa38a18c6638e7a2f92448521",
-    "dist/v2/setup.js": "cfd254b30e74a367948ed38dc47f62b9089757f54dee888073ae7746c73dd725",
+    "dist/v2/setup.js": "ca76b0c7408676510354b8c4e275b0e57f4ae399434498914c6225eb9d0b8ee1",
     "dist/v2/stopped-work.js": "6ebc73704523f97d35375e6545aff3df2fc88bff345ce55eb36c5b16317143c0",
-    "dist/v2/stream.js": "2689f5a826c94247004df762c941f2f92769c0ddd8a0da4b1d36dee312667d96",
+    "dist/v2/stream.js": "03bc1c11b9d6ad12898acc38ff604a1d5ef5e0f9cd9a489702776fc4cb64a4e3",
     "dist/v2/subagent-replay.js": "333e35589ba7b021f0e015651c77cd7350726f5c880c6127f114d88bbf684502",
     "dist/v2/subscription-guard.js": "b81f639c0b191d6d6eb4111715dc4d75b505f8dbbe5dbbba8f15509eb77e01af",
-    "dist/v2/tasks.js": "5494cfa2a57bc3db4a9d55db6055edad7a6703557aabd88e0df656aead795326",
+    "dist/v2/tasks.js": "82a057d2f584fd0013f59f43675c8e3698a9c129bf095d0dbdf1229b03597828",
     "dist/v2/terminal.js": "836482fc074e5cf33e6f9a17d7535b9acfb10d38ddd5fedccac63445c7d3a898",
     "dist/v2/tool-call-meta.js": "c5c03c5ed3194edd02a1ce3bf6d16f32c64cf8244e5d3e6625e3e8c8c5ccc77f",
     "dist/v2/tool-call.js": "1d3a6b5e6c3273e38928d8b8b1f86991eedc00543c865676170fc8eabf5857f2",
@@ -190,44 +190,44 @@
       "integrity": "sha512-mB6TH8bRutv8sIO6/nfUzPbTGU+8wYgrK/YCl77CZppBw+LJngYIWVqho5W5ZdkUc7gApjw973HrRIAwfu6Cbg=="
     },
     "node_modules/@anthropic-ai/claude-agent-sdk": {
-      "version": "0.3.353",
-      "integrity": "sha512-hdFaGUX33nWSO+jr3wkwv48JOYfmWsyetA6u6HB5P9ig925ImL1qh613YZDW0Ut/dF5Qi1MX9kyrYA5s/fJ6qw=="
+      "version": "0.3.355",
+      "integrity": "sha512-17eq37sz6AMnrKjmIcFA840LZX6lUFTYk2NGNtoKPH9zwTeKXs7GkROWNV7lpC8ipIfGERQ/ZhNA8YwKsyfyxQ=="
     },
     "node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64": {
-      "version": "0.3.353",
-      "integrity": "sha512-PrZoJvdaWRwgDa/9bxAuXzeuYWcK4p833K5q9q9ESGD6MXEgEnwzNzgLdzQS6nZE+t67Dh8i6Gi2GZDd9+DlCg=="
+      "version": "0.3.355",
+      "integrity": "sha512-QSh2J//lY2glxWW7OZrlDVuOgD1uoZkofdz8qsmFEMGHgyuJzR/ulPp9qngD43EotkRbdiPqywRLHqZmBvtGjA=="
     },
     "node_modules/@anthropic-ai/claude-agent-sdk-darwin-x64": {
-      "version": "0.3.353",
-      "integrity": "sha512-HAikHkZy0gjDn+70ivuB1PipiUOvdbIG3nRZ5yn69fcinG2b+++UOFs6DE9BcLfSLRHRUILP1kFgVwiiVMDx5w=="
+      "version": "0.3.355",
+      "integrity": "sha512-rqrXcJsK7VEICMDGyyafbJzHvpYgY/NQn6y1ZwOBLZiVZdZUyPHOMPCS/nTQCNrnLRvhukvHzfN5Fs09exhRrQ=="
     },
     "node_modules/@anthropic-ai/claude-agent-sdk-linux-arm64": {
-      "version": "0.3.353",
-      "integrity": "sha512-H0/BS6MeTSNRFuza4Pd1fw5X7L5zyz+vP6P6fpI+FTXN2oS8lpGVecwblvet7oy7hx5VZ1TpGCYrq7GhtuaTkw=="
+      "version": "0.3.355",
+      "integrity": "sha512-jWqtzC2hGof1E0xSt5j8t0lpjmApx5vLRuRxDKcqvlb0cdoF8v25Zy6Cp4AAk8Y5USHQHj7VmbWOuso4vH6K/g=="
     },
     "node_modules/@anthropic-ai/claude-agent-sdk-linux-arm64-musl": {
-      "version": "0.3.353",
-      "integrity": "sha512-1Zdt+d5+pcHVR10cjx1EU0HydXZCm6e50dP89lJU9oF0/IFUK/6+As0CgL90ivKuicnpbyZjesXYDDrXldIOtg=="
+      "version": "0.3.355",
+      "integrity": "sha512-eyYDmNf7OwC69d5aTMfvfPcO1dMSsvUflNZxHKmbK6oTLFCPc4j6UUxmt9hCVHbiu6Qnie76FVr+I3G5FuQs/A=="
     },
     "node_modules/@anthropic-ai/claude-agent-sdk-linux-x64": {
-      "version": "0.3.353",
-      "integrity": "sha512-AF7R6OtP+8PDb9+NomBUjWR32hPpbZyKaSDd5ZKqEbtfV8K8SAxZvKqyeOE7bfO+G9TwkNmjZDhuLjqzllS5Mw=="
+      "version": "0.3.355",
+      "integrity": "sha512-BAY9OFThLVV2U+m1PLFkYsOiifrV83pM5zBfANZ8GPKkTyyKGG0gOb1tJLhJvYdosL0AlkjwQ8zkmdLvk8YAEg=="
     },
     "node_modules/@anthropic-ai/claude-agent-sdk-linux-x64-musl": {
-      "version": "0.3.353",
-      "integrity": "sha512-8tZv/e2Z76SZPXGBFglnVD1Fir4Z1cz4EggXgFdiMIhP1w3D+aK8AIqkRq7xYUfRMnpKWOo2EtBA9hOIX18H3g=="
+      "version": "0.3.355",
+      "integrity": "sha512-Gt0U5RE+ZZ2We3Iu8h2vUmU/vblFTwXMvJ5RqZ2zNS41HIb5ShAWli/85V0CIPV3nIz0QUQ+afbJNIPL2dCGnA=="
     },
     "node_modules/@anthropic-ai/claude-agent-sdk-win32-arm64": {
-      "version": "0.3.353",
-      "integrity": "sha512-GX0IrLl78Lo94tTu9fmob4rLa2VMKsv16/RAFJ2CukwcVPAhgMYp4FdBeaFmz6VMiQGmQrnhT+pbM4BV/YEITw=="
+      "version": "0.3.355",
+      "integrity": "sha512-EkXDRKLvsR9q+FtChqSSADFUsx9yjlWstl0Yq8e+7ZnzxemZ/GS+jjx1MG5rTHeyYAY4j/F61GTzoNYi4jNoiQ=="
     },
     "node_modules/@anthropic-ai/claude-agent-sdk-win32-x64": {
-      "version": "0.3.353",
-      "integrity": "sha512-7+i/KMr108ITvmdzM/+lSqwkvkorcXYPsL001VAxZkkIH6v+7x2H3eHJ3O5mUgm7vGPKt8DB64ARl+Tp8xev8Q=="
+      "version": "0.3.355",
+      "integrity": "sha512-RIW7S1ifY32aJZrgc3uDxj4PCCidfs7naI7x+EEMN/4FDnySTpqhi7UirKVYIc3ePND7o1oouZ1WwAAsynkR7w=="
     },
     "node_modules/@anthropic-ai/sdk": {
-      "version": "1.24.0",
-      "integrity": "sha512-FvU0d+67HEz7d/66DA10xmhW6Qi8krvlVvGPv6tdWQ+RZKmXRh6pcWAwo/eb+SwpWTiaXtdznoR9FcPC9DWILw=="
+      "version": "1.25.0",
+      "integrity": "sha512-+PBRxK7amKUKyBpP32pyTOZlStogmvBf36RBeBK5osjWmpCupq9Z6FrdN+UiIR6+KdwbCR6196UWH9YOJAiuQQ=="
     },
     "node_modules/@babel/runtime": {
       "version": "7.29.20",
@@ -418,8 +418,8 @@
       "integrity": "sha512-T2UbfbBEF32wiepXIsMlTW9+dDYC6wMh/t/vYA4tuOMKqWz/n3vr1NFSxQiyP+zk2mXsoMA/i/7qV6LKut1t1A=="
     },
     "node_modules/hono": {
-      "version": "4.13.27",
-      "integrity": "sha512-5C6wX4P3eIpQpE7bLNu5ED904q9OrKPP4DkXBlu/PAW20332ttTi/bbZF9j5PC60g7jkSxe6BOzkB6XLciq2mQ=="
+      "version": "4.13.28",
+      "integrity": "sha512-LasKPaq2ZPkVTAOZj374th7lD1UXJx3Pl6dBmGzMi1KAoLd9JIiRABP8mlA3oKKF5JQmVD3EtBMUjVY6CtCwtw=="
     },
     "node_modules/http-errors": {
       "version": "2.0.1",

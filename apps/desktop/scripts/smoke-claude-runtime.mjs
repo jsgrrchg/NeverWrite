@@ -14,7 +14,7 @@ import { claudeHostTarget, claudeRuntimePath, validateClaudeRuntime } from "./cl
 const execute = promisify(execFile);
 const marker = "NEVERWRITE_CLAUDE_SMOKE";
 const selectedModelOption = "sonnet";
-const selectedModel = "claude-sonnet-5-5";
+const selectedModel = "claude-sonnet-5-6";
 const fixtureContent = "NeverWrite packaged Claude read this fixture.";
 
 function smokeEnvironment(root, baseUrl) {
@@ -228,8 +228,8 @@ export async function smokeClaudeRuntime({ runtimeRoot, nodeBinary, target = cla
         const session = await client.request("session/new", { cwd: workspace, mcpServers: [] });
         assert.ok(session.sessionId);
         const modelConfig = session.configOptions?.find((option) => option.id === "model");
-        assert.ok(modelConfig?.options.some((option) => option.value === selectedModelOption && option.name === "Sonnet 5.5"),
-            `ACP must offer Sonnet 5.5 as ${selectedModelOption}: ${JSON.stringify(modelConfig)}`);
+        assert.ok(modelConfig?.options.some((option) => option.value === selectedModelOption && option.name === "Sonnet 5.6"),
+            `ACP must offer Sonnet 5.6 as ${selectedModelOption}: ${JSON.stringify(modelConfig)}`);
         assert.notEqual(modelConfig.currentValue, selectedModelOption, "Smoke must exercise a model switch");
         const selected = await client.request("session/set_config_option", {
             sessionId: session.sessionId, configId: "model", value: selectedModelOption,
