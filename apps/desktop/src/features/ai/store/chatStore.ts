@@ -656,6 +656,29 @@ function canAccessAiHistoryStorageForVault(vaultPath: string) {
     );
 }
 
+/**
+ * `sessionInventoryLoaded` only says discovery finished. When saved chats could
+ * not be read in full, a missing session is unknown rather than gone, so
+ * references to it must be kept.
+ */
+export function isAiHistoryInventoryComplete(
+    state: Pick<
+        ChatStore,
+        | "historyLoadError"
+        | "historyStorageError"
+        | "historyLoadIssues"
+        | "historyStorageStatus"
+    >,
+) {
+    return (
+        !state.historyLoadError &&
+        !state.historyStorageError &&
+        state.historyLoadIssues.length === 0 &&
+        (state.historyStorageStatus === null ||
+            state.historyStorageStatus.status === "ready")
+    );
+}
+
 const historyInventoryRequests = new Map<string, Promise<AIHistoryInventory>>();
 
 async function loadAiHistoryInventory(vaultPath: string) {
@@ -10805,6 +10828,13 @@ const createChatStore: StateCreator<ChatStore> = (set, get) => {
                                 }
                             }
                         }
+                        // The backend does not know a chat until its session is
+                        // created, so a refresh must not drop one in progress.
+                        for (const [id, session] of Object.entries(state.sessionsById)) {
+                            if (session.isPendingSessionCreation && !nextSessionsById[id]) {
+                                nextSessionsById[id] = session;
+                            }
+                        }
                         const liveHistoryIds = new Set(
                             Object.values(nextSessionsById).map(
                                 (session) => session.historySessionId,
@@ -10894,7 +10924,11 @@ const createChatStore: StateCreator<ChatStore> = (set, get) => {
                     }
 
                     const hydratedActiveSessionId = get().activeSessionId;
-                    if (hydratedActiveSessionId) {
+                    if (
+                        hydratedActiveSessionId &&
+                        !get().sessionsById[hydratedActiveSessionId]
+                            ?.isPendingSessionCreation
+                    ) {
                         await ensureSessionAgentCatalogLoaded(
                             hydratedActiveSessionId,
                         );
@@ -13472,6 +13506,7 @@ const createChatStore: StateCreator<ChatStore> = (set, get) => {
                 });
                 if (
                     get().sessionInventoryLoaded &&
+                    isAiHistoryInventoryComplete(get()) &&
                     !get().sessionsById[sessionId]
                 ) {
                     useChatTabsStore.getState().removeTabsForSession(sessionId);

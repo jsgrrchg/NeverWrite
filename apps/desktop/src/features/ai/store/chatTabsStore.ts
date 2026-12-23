@@ -77,6 +77,7 @@ interface ChatTabsStore {
             runtimeId?: string | null;
         }>,
         fallbackSessionId?: string | null,
+        inventoryComplete?: boolean,
     ) => void;
     replaceSessionId: (
         oldSessionId: string,
@@ -676,7 +677,12 @@ export const useChatTabsStore = create<ChatTabsStore>((set, get) => ({
         });
     },
 
-    restoreWorkspace: (payload, validSessions, fallbackSessionId = null) => {
+    restoreWorkspace: (
+        payload,
+        validSessions,
+        fallbackSessionId = null,
+        inventoryComplete = true,
+    ) => {
         const validSessionIdSet = new Set(
             validSessions.map((s) => s.sessionId),
         );
@@ -812,7 +818,12 @@ export const useChatTabsStore = create<ChatTabsStore>((set, get) => ({
                   ? { mode: "conversation", sessionId: resolvedViewSessionId }
                   : fallbackViewSessionId
                     ? { mode: "conversation", sessionId: fallbackViewSessionId }
-                    : { mode: "empty" };
+                    : selectedId && !inventoryComplete
+                      ? {
+                            mode: "conversation",
+                            sessionId: binding?.sessionId ?? selectedId,
+                        }
+                      : { mode: "empty" };
         set({
             tabs,
             activeTabId,

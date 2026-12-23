@@ -290,4 +290,32 @@ describe("chatTabsStore", () => {
 
         expect(useChatTabsStore.getState().view).toEqual({ mode: "empty" });
     });
+
+    it("keeps an unresolved conversation while the session inventory is incomplete", () => {
+        useChatTabsStore.getState().restoreWorkspace(
+            {
+                version: 2,
+                tabs: [
+                    {
+                        id: "tab-a",
+                        conversationId: "history-a",
+                        sessionId: "persisted:history-a",
+                        historySessionId: "history-a",
+                        runtimeId: "opencode-acp",
+                    },
+                ],
+                view: { mode: "conversation", sessionId: "history-a" },
+                activeTabId: "tab-a",
+            },
+            [],
+            null,
+            false,
+        );
+
+        expect(useChatTabsStore.getState().view).toEqual({
+            mode: "conversation",
+            sessionId: "persisted:history-a",
+        });
+        expect(useChatTabsStore.getState().tabs).toHaveLength(1);
+    });
 });
