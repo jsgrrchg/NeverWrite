@@ -77,6 +77,7 @@ interface ChatTabsStore {
             runtimeId?: string | null;
         }>,
         fallbackSessionId?: string | null,
+        inventoryComplete?: boolean,
     ) => void;
     replaceSessionId: (
         oldSessionId: string,
@@ -174,13 +175,24 @@ function normalizeWorkspace(
     };
 }
 
+function isPendingSessionId(sessionId: string): boolean {
+    return sessionId.startsWith("pending:");
+}
+
 function normalizeHistoryFilter(value: unknown): ChatHistoryFilter {
     return value === "active" || value === "archived" ? value : "all";
 }
 function normalizePaneView(value: unknown): ChatPaneView {
     if (!value || typeof value !== "object") return { mode: "empty" };
     const view = value as Partial<Extract<ChatPaneView, { mode: "conversation" }>> & { selectedHistorySessionId?: unknown; mode?: string };
-    if (view.mode === "conversation" && typeof view.sessionId === "string" && view.sessionId) return { mode: "conversation", sessionId: view.sessionId };
+    if (
+        view.mode === "conversation" &&
+        typeof view.sessionId === "string" &&
+        view.sessionId &&
+        !isPendingSessionId(view.sessionId)
+    ) {
+        return { mode: "conversation", sessionId: view.sessionId };
+    }
     if ((value as { mode?: string }).mode === "history") return { mode: "history", selectedHistorySessionId: typeof view.selectedHistorySessionId === "string" ? view.selectedHistorySessionId : null, returnSessionId: null };
     return { mode: "empty" };
 }
@@ -191,12 +203,29 @@ function buildPersistedWorkspace(
     view: ChatPaneView = { mode: "empty" },
     historyFilter: ChatHistoryFilter = "all",
 ): PersistedChatWorkspace {
-    const normalizedTabs = normalizeTabs(tabs, activeTabId);
+    const normalizedTabs = normalizeTabs(
+        tabs.filter((tab) => !isPendingSessionId(tab.sessionId)),
+        activeTabId,
+    );
+    const persistedView: ChatPaneView =
+        view.mode === "conversation"
+            ? isPendingSessionId(view.sessionId)
+                ? { mode: "empty" }
+                : {
+                      ...view,
+                      sessionId:
+                          normalizedTabs.find(
+                              (tab) => tab.sessionId === view.sessionId,
+                          )?.conversationId ?? view.sessionId,
+                  }
+            : view.mode === "history"
+              ? { ...view, returnSessionId: null }
+              : view;
 
     return {
         version: CHAT_TABS_PERSIST_VERSION,
         tabs: normalizedTabs,
-        view: view.mode === "conversation" ? { ...view, sessionId: normalizedTabs.find(tab => tab.sessionId === view.sessionId)?.conversationId ?? view.sessionId } : view.mode === "history" ? { ...view, returnSessionId: null } : view,
+        view: persistedView,
         historyFilter,
         activeTabId: resolveActiveTabId(normalizedTabs, activeTabId),
     };
@@ -232,7 +261,8 @@ function normalizeParsedWorkspace(raw: unknown, vaultPath: string): PersistedCha
                 typeof current.id !== "string" ||
                 current.id.length === 0 ||
                 typeof current.sessionId !== "string" ||
-                current.sessionId.length === 0
+                current.sessionId.length === 0 ||
+                isPendingSessionId(current.sessionId)
             ) {
                 return null;
             }
@@ -647,7 +677,12 @@ export const useChatTabsStore = create<ChatTabsStore>((set, get) => ({
         });
     },
 
-    restoreWorkspace: (payload, validSessions, fallbackSessionId = null) => {
+    restoreWorkspace: (
+        payload,
+        validSessions,
+        fallbackSessionId = null,
+        inventoryComplete = true,
+    ) => {
         const validSessionIdSet = new Set(
             validSessions.map((s) => s.sessionId),
         );
@@ -709,6 +744,10 @@ export const useChatTabsStore = create<ChatTabsStore>((set, get) => ({
                         );
                     }
 
+                    if (isPendingSessionId(tab.sessionId)) {
+                        return null;
+                    }
+
                     const historySessionId = resolveTabHistorySessionId(tab);
                     if (!historySessionId) return tab;
 
@@ -750,12 +789,45 @@ export const useChatTabsStore = create<ChatTabsStore>((set, get) => ({
         }
 
         const savedView = workspace?.view;
-        const selectedId = savedView?.mode === "conversation" ? savedView.sessionId : null;
-        const binding = selectedId ? tabs.find(tab => tab.sessionId === selectedId || resolveTabConversationId(tab) === selectedId) : null;
+        const selectedId =
+            savedView?.mode === "conversation" ? savedView.sessionId : null;
+        const binding = selectedId
+            ? tabs.find(
+                  (tab) =>
+                      tab.sessionId === selectedId ||
+                      resolveTabConversationId(tab) === selectedId,
+              )
+            : null;
+        const resolvedViewSessionId = selectedId
+            ? (binding && validSessionIdSet.has(binding.sessionId)
+                  ? binding.sessionId
+                  : null) ??
+              sessionIdByConversationId.get(selectedId) ??
+              (validSessionIdSet.has(selectedId) ? selectedId : null) ??
+              sessionIdByHistoryId.get(selectedId) ??
+              null
+            : null;
+        const fallbackViewSessionId =
+            fallbackSessionId && validSessionIdSet.has(fallbackSessionId)
+                ? fallbackSessionId
+                : null;
+        const nextView: ChatPaneView =
+            savedView?.mode === "history"
+                ? { ...savedView, returnSessionId: null }
+                : resolvedViewSessionId
+                  ? { mode: "conversation", sessionId: resolvedViewSessionId }
+                  : fallbackViewSessionId
+                    ? { mode: "conversation", sessionId: fallbackViewSessionId }
+                    : selectedId && !inventoryComplete
+                      ? {
+                            mode: "conversation",
+                            sessionId: binding?.sessionId ?? selectedId,
+                        }
+                      : { mode: "empty" };
         set({
             tabs,
             activeTabId,
-            view: savedView?.mode === "history" ? { ...savedView, returnSessionId: null } : binding ? { mode: "conversation", sessionId: binding.sessionId } : savedView ?? { mode: "empty" },
+            view: nextView,
             historyFilter: workspace?.historyFilter ?? "all",
         });
     },

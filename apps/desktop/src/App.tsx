@@ -114,7 +114,12 @@ import {
     resetChatTabsStore,
     useChatTabsStore,
 } from "./features/ai/store/chatTabsStore";
-import { resetChatStore, useChatStore } from "./features/ai/store/chatStore";
+import { createNewChatInWorkspace } from "./features/ai/chatPaneMovement";
+import {
+    isAiHistoryInventoryComplete,
+    resetChatStore,
+    useChatStore,
+} from "./features/ai/store/chatStore";
 import { useTerminalRuntimeStore } from "./features/terminal/terminalRuntimeStore";
 import { shouldAllowNativeContextMenu } from "./features/spellcheck/contextMenu";
 import { YouTubeModalHost } from "./features/editor/YouTubeModalHost";
@@ -1618,13 +1623,45 @@ export default function App() {
                     return;
                 }
                 const chatState = useChatStore.getState();
-                restoreChatWorkspace(workspace, Object.values(chatState.sessionsById), null);
+                const savedConversationId =
+                    workspace?.view?.mode === "conversation"
+                        ? workspace.view.sessionId
+                        : null;
+                const inventoryComplete =
+                    isAiHistoryInventoryComplete(chatState);
+                restoreChatWorkspace(
+                    workspace,
+                    Object.values(chatState.sessionsById),
+                    null,
+                    inventoryComplete,
+                );
                 restoredWorkspace = true;
                 const restored = useChatTabsStore.getState();
                 await useChatStore.getState().reconcileRestoredWorkspaceTabs(
                     restored.tabs.map(tab => ({ id: tab.id, sessionId: tab.sessionId, historySessionId: tab.historySessionId ?? tab.conversationId ?? null, runtimeId: tab.runtimeId ?? null })),
                     null,
                 );
+                if (
+                    !cancelled &&
+                    savedConversationId &&
+                    inventoryComplete &&
+                    useChatTabsStore.getState().view.mode === "empty" &&
+                    useChatStore.getState().getDefaultNewChatRuntimeId?.()
+                ) {
+                    const wasChatPaneVisible =
+                        useLayoutStore.getState().chatPaneVisible;
+                    const newSessionId = await createNewChatInWorkspace();
+                    if (newSessionId) {
+                        // The new chat replaces the lost one; keeping both
+                        // would add a dead tab on every launch.
+                        useChatTabsStore
+                            .getState()
+                            .removeTabsForSession(savedConversationId);
+                    }
+                    if (!wasChatPaneVisible) {
+                        useLayoutStore.getState().setChatPaneVisible(false);
+                    }
+                }
             } catch (error) {
                 if (!restoredWorkspace) {
                     hydrateChatWorkspace(workspace);

@@ -313,9 +313,23 @@ export function AIChatSessionView({
     );
 
     // Runtime resolution
+    const isInitializing = useChatStore((s) => s.isInitializing);
     const runtimes = useChatStore((s) => s.runtimes);
     const setupStatusByRuntimeId = useChatStore(
         (state) => state.setupStatusByRuntimeId,
+    );
+    const hasReadyProvider = useMemo(
+        () =>
+            runtimes.some((descriptor) => {
+                if (descriptor.runtime.id === "claude-code-terminal") {
+                    return false;
+                }
+                const status = setupStatusByRuntimeId[descriptor.runtime.id];
+                return (
+                    status?.authReady === true && !status.onboardingRequired
+                );
+            }),
+        [runtimes, setupStatusByRuntimeId],
     );
     const activeRuntimeId = session?.runtimeId ?? null;
     const activeRuntime = runtimes.find(
@@ -1321,6 +1335,16 @@ export function AIChatSessionView({
                                       ? pendingSessionError
                                           ? "Agent unavailable"
                                           : "Loading agent"
+                                    : session?.isResumingSession
+                                      ? "Resuming conversation…"
+                                    : activeConnection.status === "loading"
+                                      ? "Loading agent"
+                                    : !session
+                                      ? isInitializing
+                                          ? "Loading conversation…"
+                                          : hasReadyProvider
+                                            ? "Session unavailable — start a new chat"
+                                            : undefined
                                       : undefined
                             }
                             contextBar={

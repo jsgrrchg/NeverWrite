@@ -1208,4 +1208,64 @@ describe("AIChatSessionView", () => {
             useChatStore.getState().composerPartsBySessionId["session-a"],
         ).toHaveLength(MAX_IMAGE_ATTACHMENTS_PER_MESSAGE);
     });
+
+    it("does not fall back to the provider setup hint when a provider is connected or while resuming", () => {
+        useChatStore.setState({
+            sessionsById: {},
+            isInitializing: false,
+            runtimes: [
+                {
+                    runtime: {
+                        id: "opencode-acp",
+                        name: "OpenCode ACP",
+                        capabilities: ["create_session"],
+                    },
+                    models: [{ id: "model-1", name: "Model 1" }],
+                    modes: [],
+                    configOptions: [],
+                },
+            ] as never,
+            setupStatusByRuntimeId: {
+                "opencode-acp": {
+                    runtimeId: "opencode-acp",
+                    authReady: true,
+                    onboardingRequired: false,
+                    authMethods: [],
+                    statusMessage: null,
+                    cliInstalled: true,
+                    cliPath: "/usr/local/bin/opencode",
+                },
+            } as never,
+        });
+
+        const view = renderComponent(
+            <AIChatSessionView sessionId="ses_missing" focused />,
+        );
+        expect(screen.getByTestId("chat-composer")).toHaveTextContent(
+            "Session unavailable — start a new chat",
+        );
+
+        useChatStore.setState({ isInitializing: true });
+        view.rerender(<AIChatSessionView sessionId="ses_missing" focused />);
+        expect(screen.getByTestId("chat-composer")).toHaveTextContent(
+            "Loading conversation…",
+        );
+
+        useChatStore.setState({
+            isInitializing: false,
+            setupStatusByRuntimeId: {
+                "opencode-acp": {
+                    runtimeId: "opencode-acp",
+                    authReady: false,
+                    onboardingRequired: true,
+                    authMethods: [],
+                    statusMessage: null,
+                    cliInstalled: true,
+                    cliPath: "/usr/local/bin/opencode",
+                },
+            } as never,
+        });
+        view.rerender(<AIChatSessionView sessionId="ses_missing" focused />);
+        expect(screen.getByTestId("chat-composer")).toHaveTextContent("");
+    });
 });
