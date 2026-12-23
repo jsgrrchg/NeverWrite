@@ -1,8 +1,8 @@
-version: "0.8.16"
-releaseDate: "2026-11-21T00:30:17.352Z"
-path: "https://github.com/jsgrrchg/NeverWrite/releases/download/v0.8.16/NeverWrite-0.8.16-arm64.AppImage"
-sha512: "tIEtZr7p3s5wdTm9ZCIA5FCoWqPZLJDCWaTKflbKxzTcFS7EbnmsXbN2KaQFCPE188ZQoFFQmi35Yjma9g6kMA=="
+version: "0.8.17"
+releaseDate: "2026-12-23T05:30:02.270Z"
+path: "https://github.com/jsgrrchg/NeverWrite/releases/download/v0.8.17/NeverWrite-0.8.17-arm64.AppImage"
+sha512: "Ur8AF54Z/9e9iK88F3iUUbgVqo/Wpz1dwGeEyAfWFHnM5QLZM+44MDhH1DojM8itVFLNMD96liL3m62wfGNBaw=="
 files:
-  - url: "https://github.com/jsgrrchg/NeverWrite/releases/download/v0.8.16/NeverWrite-0.8.16-arm64.AppImage"
-    sha512: "tIEtZr7p3s5wdTm9ZCIA5FCoWqPZLJDCWaTKflbKxzTcFS7EbnmsXbN2KaQFCPE188ZQoFFQmi35Yjma9g6kMA=="
-    size: 610247408
+  - url: "https://github.com/jsgrrchg/NeverWrite/releases/download/v0.8.17/NeverWrite-0.8.17-arm64.AppImage"
+    sha512: "Ur8AF54Z/9e9iK88F3iUUbgVqo/Wpz1dwGeEyAfWFHnM5QLZM+44MDhH1DojM8itVFLNMD96liL3m62wfGNBaw=="
+    size: 655409880

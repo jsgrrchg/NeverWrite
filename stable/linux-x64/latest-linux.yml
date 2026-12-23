@@ -1,9 +1,9 @@
-version: 0.8.16
+version: 0.8.17
 files:
-  - url: https://github.com/jsgrrchg/NeverWrite/releases/download/v0.8.16/NeverWrite-0.8.16-x64.AppImage
-    sha512: W30YoQ83GirLxJ03Y//PGyaoWx3sA9EOr6yMWlLcc6tGZYc3A5WUuv5tPwTJoxGYl4X/PHlPvDL06WcxxUIjZA==
-    size: 605107408
-    blockMapSize: 619748
-path: https://github.com/jsgrrchg/NeverWrite/releases/download/v0.8.16/NeverWrite-0.8.16-x64.AppImage
-sha512: W30YoQ83GirLxJ03Y//PGyaoWx3sA9EOr6yMWlLcc6tGZYc3A5WUuv5tPwTJoxGYl4X/PHlPvDL06WcxxUIjZA==
-releaseDate: '2026-11-21T00:18:07.307Z'
+  - url: https://github.com/jsgrrchg/NeverWrite/releases/download/v0.8.17/NeverWrite-0.8.17-x64.AppImage
+    sha512: C4T/1ny2g/4aS5mGZMRea4MqDFlx+hAgy8pKUkgrR/PB5meiH6mWLSEuwApHn29iytdZco84LgGMUMGmIoceFA==
+    size: 649771485
+    blockMapSize: 678385
+path: https://github.com/jsgrrchg/NeverWrite/releases/download/v0.8.17/NeverWrite-0.8.17-x64.AppImage
+sha512: C4T/1ny2g/4aS5mGZMRea4MqDFlx+hAgy8pKUkgrR/PB5meiH6mWLSEuwApHn29iytdZco84LgGMUMGmIoceFA==
+releaseDate: '2026-12-23T05:30:02.740Z'
