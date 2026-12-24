@@ -4,7 +4,11 @@ packages:
 overrides:
     brace-expansion: 1.1.16
     css-what: 8.1.0
+    domutils: 4.1.2
     esbuild: 0.28.1
+    # linkedom still asks for htmlparser2 10, which depends on the unpatched domutils 3.x.
+    # Remove once linkedom moves to htmlparser2 11 or newer.
+    htmlparser2: 12.0.0
     node-notifier>uuid: 11.1.1
     shell-quote: 1.9.0
     source-map-js: 1.2.2
