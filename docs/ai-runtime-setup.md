@@ -191,15 +191,17 @@ When NeverWrite configures a Claude gateway through ACP, that route is authorita
 
 ### Removed Gemini ACP Support
 
-NeverWrite no longer registers a `gemini-acp` provider. Google redirected
-Gemini CLI subscription usage toward Antigravity, and Antigravity is closed
-source and does not expose ACP support for third-party apps. That leaves no
-stable ACP path for NeverWrite to launch or authenticate Gemini as an app-owned
-runtime.
+NeverWrite no longer registers a built-in `gemini-acp` provider and does not
+bundle or authenticate Gemini or Antigravity as an app-owned runtime.
 
-Antigravity can still be used manually from a terminal outside NeverWrite. It is
-not managed by the AI Providers setup UI, does not participate in NeverWrite
-chat sessions, and does not receive NeverWrite's review/change-control events.
+Google documents a native ACP server in the
+[Antigravity CLI](https://antigravity.google/docs/cli/acp/) launched with
+`agy acp` over stdio. To use Antigravity in NeverWrite, install and sign in to
+the Antigravity CLI yourself, then configure it with the **Add Antigravity
+preset** action in **Settings → AI Providers → Custom ACP runtimes**. NeverWrite
+runs it as an externally authenticated custom ACP runtime rather than a
+built-in provider. See [Configurable Custom ACP Runtimes](custom-acp-runtimes.md)
+for setup details.
 
 ### Grok
 

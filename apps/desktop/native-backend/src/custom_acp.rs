@@ -47,6 +47,9 @@ const USER_RUNTIME_PATHS: &[&str] = &[
     ".asdf/shims",
     ".local/share/mise/shims",
 ];
+// Path segments below %LOCALAPPDATA% where native Windows installers place CLIs.
+#[cfg(any(windows, test))]
+const WINDOWS_LOCAL_APP_DATA_RUNTIME_PATHS: &[&[&str]] = &[&["agy", "bin"]];
 #[cfg(not(windows))]
 const SYSTEM_RUNTIME_PATHS: &[&str] = &[
     "/opt/homebrew/bin",
@@ -756,14 +759,41 @@ fn controlled_runtime_path_entries(executable: Option<&Path>, home: Option<&Path
     #[cfg(not(windows))]
     entries.extend(SYSTEM_RUNTIME_PATHS.iter().map(PathBuf::from));
     #[cfg(windows)]
-    if let Some(system_root) = std::env::var_os("SystemRoot").map(PathBuf::from) {
-        entries.push(system_root.join("System32"));
-        entries.push(system_root);
+    {
+        let local_app_data = std::env::var_os("LOCALAPPDATA")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        entries.extend(windows_local_app_data_runtime_paths(
+            local_app_data.as_deref(),
+            home,
+        ));
+        if let Some(system_root) = std::env::var_os("SystemRoot").map(PathBuf::from) {
+            entries.push(system_root.join("System32"));
+            entries.push(system_root);
+        }
     }
 
     let mut seen = HashSet::new();
     entries.retain(|entry| seen.insert(entry.clone()));
     entries
+}
+
+// Compiled for tests on every platform so the lookup is covered outside Windows.
+#[cfg(any(windows, test))]
+fn windows_local_app_data_runtime_paths(
+    local_app_data: Option<&Path>,
+    home: Option<&Path>,
+) -> Vec<PathBuf> {
+    local_app_data
+        .map(Path::to_path_buf)
+        .or_else(|| home.map(|home| home.join("AppData").join("Local")))
+        .map(|base| {
+            WINDOWS_LOCAL_APP_DATA_RUNTIME_PATHS
+                .iter()
+                .map(|segments| base.join(segments.iter().collect::<PathBuf>()))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn build_isolated_custom_acp_env(
@@ -996,6 +1026,22 @@ mod tests {
                 .unwrap();
         }
         assert!(capacity.restore(&deleted.id).is_err());
+    }
+
+    #[test]
+    fn windows_runtime_paths_include_the_default_antigravity_install_directory() {
+        let home = Path::new("home");
+        let local_app_data = Path::new("redirected");
+
+        assert_eq!(
+            windows_local_app_data_runtime_paths(Some(local_app_data), Some(home)),
+            vec![local_app_data.join("agy").join("bin")]
+        );
+        assert_eq!(
+            windows_local_app_data_runtime_paths(None, Some(home)),
+            vec![home.join("AppData").join("Local").join("agy").join("bin")]
+        );
+        assert!(windows_local_app_data_runtime_paths(None, None).is_empty());
     }
 
     #[cfg(unix)]

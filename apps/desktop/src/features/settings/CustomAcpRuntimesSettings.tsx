@@ -50,6 +50,36 @@ type FormState = {
     env: string;
 };
 
+type CustomAcpRuntimePreset = {
+    readonly id: string;
+    readonly label: string;
+    readonly form: FormState;
+    readonly searchTerms: readonly string[];
+};
+
+const CUSTOM_ACP_RUNTIME_PRESETS: readonly CustomAcpRuntimePreset[] = [
+    {
+        id: "antigravity",
+        label: "Add Antigravity preset",
+        form: {
+            displayName: "Antigravity",
+            command: "agy",
+            args: "acp",
+            env: "",
+        },
+        searchTerms: ["Antigravity", "Antigravity CLI", "agy", "agy acp"],
+    },
+];
+
+export const CUSTOM_ACP_RUNTIME_PRESET_SEARCH_VALUES: readonly string[] =
+    CUSTOM_ACP_RUNTIME_PRESETS.flatMap((preset) => [
+        preset.label,
+        preset.form.displayName,
+        preset.form.command,
+        preset.form.args,
+        ...preset.searchTerms,
+    ]);
+
 function getErrorMessage(error: unknown, fallback: string) {
     if (error instanceof Error && error.message.trim()) return error.message;
     if (typeof error === "string" && error.trim()) return error;
@@ -317,6 +347,13 @@ export function CustomAcpRuntimesSettings({
         setVerification(null);
     };
 
+    const startCreateFromPreset = (preset: CustomAcpRuntimePreset) => {
+        setEditingId("new");
+        setForm({ ...preset.form });
+        setError(null);
+        setVerification(null);
+    };
+
     const startEdit = (definition: AICustomAcpRuntimeDefinition) => {
         setEditingId(definition.id);
         setForm(definitionToForm(definition));
@@ -440,6 +477,7 @@ export function CustomAcpRuntimesSettings({
             "Custom ACP runtimes",
             "Add runtime",
             "Authentication managed by the runtime",
+            ...CUSTOM_ACP_RUNTIME_PRESET_SEARCH_VALUES,
         );
 
     if (!hasSearchMatch) return null;
@@ -478,10 +516,33 @@ export function CustomAcpRuntimesSettings({
                     Add ACP-compatible local runtimes. Authentication managed by
                     the runtime; NeverWrite does not store custom runtime secrets.
                 </div>
-                <div style={{ padding: "0 14px 12px" }}>
-                    <button type="button" onClick={startCreate} style={buttonStyle}>
+                <div
+                    style={{
+                        display: "flex",
+                        gap: 8,
+                        flexWrap: "wrap",
+                        padding: "0 14px 12px",
+                    }}
+                >
+                    <button
+                        type="button"
+                        disabled={busy}
+                        onClick={startCreate}
+                        style={buttonStyle}
+                    >
                         Add runtime
                     </button>
+                    {CUSTOM_ACP_RUNTIME_PRESETS.map((preset) => (
+                        <button
+                            key={preset.id}
+                            type="button"
+                            disabled={busy}
+                            onClick={() => startCreateFromPreset(preset)}
+                            style={buttonStyle}
+                        >
+                            {preset.label}
+                        </button>
+                    ))}
                 </div>
                 {editingId === "new" && (
                     <RuntimeForm
@@ -589,7 +650,9 @@ export function CustomAcpRuntimesSettings({
                             borderTop: "1px solid var(--border)",
                         }}
                     >
-                        No custom runtimes configured.
+                        {active.length > 0
+                            ? "No matching custom runtimes."
+                            : "No custom runtimes configured."}
                     </div>
                 )}
                 {error && editingId == null && (

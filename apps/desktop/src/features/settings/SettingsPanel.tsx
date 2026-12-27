@@ -90,6 +90,7 @@ import { getChatPillMetrics } from "../ai/components/chatPillMetrics";
 import { SCREENSHOT_RETENTION_OPTIONS } from "../ai/screenshotRetention";
 import { PROVIDER_CATALOG } from "../ai/utils/runtimeMetadata";
 import { AIProvidersSettings } from "./AIProvidersSettings";
+import { CUSTOM_ACP_RUNTIME_PRESET_SEARCH_VALUES } from "./CustomAcpRuntimesSettings";
 import { AIHistoryStorageControl } from "../ai/components/AIHistoryStorageControl";
 import { ShortcutRecorder } from "./ShortcutRecorder";
 import { ExtensionFilterInput } from "./ExtensionFilterInput";
@@ -5627,6 +5628,7 @@ function getDynamicCategorySearchValues(
                     provider.company,
                 ]),
                 "Custom ACP runtimes",
+                ...CUSTOM_ACP_RUNTIME_PRESET_SEARCH_VALUES,
                 "Runtime name",
                 "Command",
                 "Arguments",
