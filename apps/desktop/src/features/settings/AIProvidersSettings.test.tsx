@@ -1297,5 +1297,37 @@ describe("AIProvidersSettings", () => {
             }),
         ).toBeInTheDocument();
         expect(screen.getByText("Custom ACP runtimes")).toBeInTheDocument();
+        expect(
+            await screen.findByText("No custom runtimes configured."),
+        ).toBeInTheDocument();
+    });
+
+    it("distinguishes runtimes hidden by search from an empty catalog", async () => {
+        apiMocks.aiListCustomRuntimes.mockResolvedValue([
+            {
+                id: "custom:123e4567-e89b-12d3-a456-426614174004",
+                revision: 1,
+                launchFingerprint: "e".repeat(64),
+                displayName: "Research agent",
+                command: "research-agent",
+                args: [],
+                env: {},
+                authMode: "external",
+            },
+        ]);
+
+        renderComponent(
+            <AIProvidersSettings
+                searchQuery={createSettingsSearchQuery("Antigravity")}
+            />,
+        );
+
+        expect(
+            await screen.findByText("No matching custom runtimes."),
+        ).toBeInTheDocument();
+        expect(
+            screen.queryByText("No custom runtimes configured."),
+        ).not.toBeInTheDocument();
+        expect(screen.queryByText("Research agent")).not.toBeInTheDocument();
     });
 });

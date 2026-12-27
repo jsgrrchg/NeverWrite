@@ -41,7 +41,7 @@ Selecting **Add Antigravity preset** opens the editable custom runtime form pref
 | Environment | Empty |
 | Authentication | External (managed by the runtime) |
 
-Selecting the preset does not create a runtime until you submit the form. If `agy` is installed outside NeverWrite's controlled runtime `PATH`, replace `agy` in **Command** with the absolute executable path (for example, `/opt/homebrew/bin/agy` or `/Users/me/.local/bin/agy`). Choose **Verify executable** to confirm NeverWrite can resolve and execute the binary, then choose **Add runtime** to save it. Note that **Verify executable** only checks the binary; ACP compatibility and CLI sign-in are verified when starting a chat.
+Selecting the preset does not create a runtime until you submit the form. NeverWrite searches the default Antigravity CLI install locations: `~/.local/bin` on macOS and Linux, and `%LOCALAPPDATA%\agy\bin` on Windows. If `agy` is installed outside NeverWrite's controlled runtime `PATH`, replace `agy` in **Command** with the absolute executable path (for example, `/opt/homebrew/bin/agy` on macOS or `C:\Users\me\AppData\Local\agy\bin\agy.exe` on Windows). Choose **Verify executable** to confirm NeverWrite can resolve and execute the binary, then choose **Add runtime** to save it. Note that **Verify executable** only checks the binary; ACP compatibility and CLI sign-in are verified when starting a chat.
 
 ## Authentication and environment boundary
 

@@ -71,6 +71,15 @@ const CUSTOM_ACP_RUNTIME_PRESETS: readonly CustomAcpRuntimePreset[] = [
     },
 ];
 
+export const CUSTOM_ACP_RUNTIME_PRESET_SEARCH_VALUES: readonly string[] =
+    CUSTOM_ACP_RUNTIME_PRESETS.flatMap((preset) => [
+        preset.label,
+        preset.form.displayName,
+        preset.form.command,
+        preset.form.args,
+        ...preset.searchTerms,
+    ]);
+
 function getErrorMessage(error: unknown, fallback: string) {
     if (error instanceof Error && error.message.trim()) return error.message;
     if (typeof error === "string" && error.trim()) return error;
@@ -468,13 +477,7 @@ export function CustomAcpRuntimesSettings({
             "Custom ACP runtimes",
             "Add runtime",
             "Authentication managed by the runtime",
-            ...CUSTOM_ACP_RUNTIME_PRESETS.flatMap((preset) => [
-                preset.label,
-                preset.form.displayName,
-                preset.form.command,
-                preset.form.args,
-                ...preset.searchTerms,
-            ]),
+            ...CUSTOM_ACP_RUNTIME_PRESET_SEARCH_VALUES,
         );
 
     if (!hasSearchMatch) return null;
@@ -647,7 +650,9 @@ export function CustomAcpRuntimesSettings({
                             borderTop: "1px solid var(--border)",
                         }}
                     >
-                        No custom runtimes configured.
+                        {active.length > 0
+                            ? "No matching custom runtimes."
+                            : "No custom runtimes configured."}
                     </div>
                 )}
                 {error && editingId == null && (
