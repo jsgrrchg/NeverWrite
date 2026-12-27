@@ -34,6 +34,12 @@ refactors, dependency updates, CI changes, and code cleanup do not belong here.
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- Added an Antigravity preset under **Settings → AI Providers → Custom ACP runtimes** that prefills the local `agy acp` runtime configuration using your installed Antigravity CLI and its external sign-in.
+
 ## [0.8.17] - 2026-12-23
 
 ### Added

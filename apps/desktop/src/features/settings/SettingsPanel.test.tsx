@@ -94,6 +94,8 @@ const aiApiMocks = vi.hoisted(() => ({
               },
     ),
     aiUpdateSetup: vi.fn(),
+    aiListCustomRuntimes: vi.fn(async () => []),
+    aiListDeletedCustomRuntimes: vi.fn(async () => []),
     aiLogout: vi.fn(),
     aiStartAuth: vi.fn(),
     aiStartAuthTerminalSession: vi.fn(),
@@ -525,6 +527,21 @@ describe("SettingsPanel", () => {
 
         expect(screen.getByText("Inline review in editor")).toBeInTheDocument();
         expect(screen.queryByText("Chat font family")).not.toBeInTheDocument();
+    });
+
+    it("finds the Antigravity custom ACP preset through settings search", async () => {
+        renderComponent(<SettingsPanel onClose={() => {}} />);
+
+        fireEvent.change(
+            screen.getByRole("textbox", { name: "Search settings" }),
+            { target: { value: "Antigravity" } },
+        );
+
+        expect(
+            await screen.findByRole("button", {
+                name: "Add Antigravity preset",
+            }),
+        ).toBeInTheDocument();
     });
 
     it("opens GitHub feedback links from the feedback settings panel", () => {

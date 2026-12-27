@@ -22,6 +22,27 @@ REVIEW_PROFILE=careful
 
 The command is an executable path or a command resolvable through the controlled runtime `PATH`. NeverWrite invokes it directly with an argument vector. It does not run a shell, interpolate shell syntax, or evaluate arguments such as `;`, `&&`, `$()`, or redirections.
 
+### Antigravity preset
+
+[Antigravity CLI](https://antigravity.google/docs/cli/acp/) provides a native ACP server over stdio (`agy acp`). NeverWrite includes an **Add Antigravity preset** action alongside **Add runtime** in **Settings → AI Providers → Custom ACP runtimes**.
+
+Before using the preset:
+
+1. Install the Antigravity CLI locally so the `agy` executable is available on your machine.
+2. Sign in through the Antigravity CLI itself. Authentication remains managed externally by the CLI; NeverWrite does not bundle Antigravity or store its credentials.
+
+Selecting **Add Antigravity preset** opens the editable custom runtime form prefilled with:
+
+| Field | Value |
+| --- | --- |
+| Runtime name | `Antigravity` |
+| Command | `agy` |
+| Arguments | `acp` |
+| Environment | Empty |
+| Authentication | External (managed by the runtime) |
+
+Selecting the preset does not create a runtime until you submit the form. If `agy` is installed outside NeverWrite's controlled runtime `PATH`, replace `agy` in **Command** with the absolute executable path (for example, `/opt/homebrew/bin/agy` or `/Users/me/.local/bin/agy`). Choose **Verify executable** to confirm NeverWrite can resolve and execute the binary, then choose **Add runtime** to save it. Note that **Verify executable** only checks the binary; ACP compatibility and CLI sign-in are verified when starting a chat.
+
 ## Authentication and environment boundary
 
 Authentication is managed by the custom runtime. NeverWrite does not show built-in sign-in controls for it, does not persist custom runtime secrets, and does not inject Codex, Claude, Grok, Kilo, or OpenCode credentials into its process.

@@ -1109,4 +1109,193 @@ describe("AIProvidersSettings", () => {
             );
         });
     });
+
+    it("prefills, verifies, and creates the Antigravity custom ACP preset", async () => {
+        apiMocks.aiVerifyCustomRuntime.mockResolvedValue({
+            state: "ready",
+            command: "agy",
+            executablePath: "/usr/local/bin/agy",
+            message: "Executable is ready.",
+        });
+        apiMocks.aiCreateCustomRuntime.mockResolvedValue({
+            id: "custom:123e4567-e89b-12d3-a456-426614174002",
+            revision: 1,
+            launchFingerprint: "c".repeat(64),
+            displayName: "Antigravity",
+            command: "agy",
+            args: ["acp"],
+            env: {},
+            authMode: "external",
+        });
+
+        renderComponent(<AIProvidersSettings />);
+
+        fireEvent.click(
+            await screen.findByRole("button", {
+                name: "Add Antigravity preset",
+            }),
+        );
+
+        expect(screen.getByLabelText("Runtime name")).toHaveValue(
+            "Antigravity",
+        );
+        expect(screen.getByLabelText("Command")).toHaveValue("agy");
+        expect(screen.getByLabelText("Arguments")).toHaveValue("acp");
+        expect(screen.getByLabelText("Environment")).toHaveValue("");
+        expect(
+            screen.getByText(
+                "Authentication managed by the runtime. NeverWrite does not store custom runtime secrets.",
+            ),
+        ).toBeInTheDocument();
+        expect(apiMocks.aiVerifyCustomRuntime).not.toHaveBeenCalled();
+        expect(apiMocks.aiCreateCustomRuntime).not.toHaveBeenCalled();
+
+        fireEvent.click(
+            screen.getByRole("button", { name: "Verify executable" }),
+        );
+        await waitFor(() => {
+            expect(apiMocks.aiVerifyCustomRuntime).toHaveBeenCalledWith({
+                displayName: "Antigravity",
+                command: "agy",
+                args: ["acp"],
+                env: {},
+                authMode: "external",
+            });
+        });
+        expect(screen.getByText("Executable is ready.")).toBeInTheDocument();
+
+        fireEvent.click(
+            screen.getAllByRole("button", { name: "Add runtime" }).at(-1)!,
+        );
+        await waitFor(() => {
+            expect(apiMocks.aiCreateCustomRuntime).toHaveBeenCalledWith({
+                displayName: "Antigravity",
+                command: "agy",
+                args: ["acp"],
+                env: {},
+                authMode: "external",
+            });
+        });
+    });
+
+    it("passes an edited Antigravity executable path unchanged to verification and creation", async () => {
+        const customPath = "/opt/homebrew/bin/agy";
+        apiMocks.aiVerifyCustomRuntime.mockResolvedValue({
+            state: "ready",
+            command: customPath,
+            executablePath: customPath,
+            message: "Executable is ready.",
+        });
+        apiMocks.aiCreateCustomRuntime.mockResolvedValue({
+            id: "custom:123e4567-e89b-12d3-a456-426614174003",
+            revision: 1,
+            launchFingerprint: "d".repeat(64),
+            displayName: "Antigravity",
+            command: customPath,
+            args: ["acp"],
+            env: {},
+            authMode: "external",
+        });
+
+        renderComponent(<AIProvidersSettings />);
+
+        fireEvent.click(
+            await screen.findByRole("button", {
+                name: "Add Antigravity preset",
+            }),
+        );
+        fireEvent.change(screen.getByLabelText("Command"), {
+            target: { value: customPath },
+        });
+
+        fireEvent.click(
+            screen.getByRole("button", { name: "Verify executable" }),
+        );
+        await waitFor(() => {
+            expect(apiMocks.aiVerifyCustomRuntime).toHaveBeenCalledWith({
+                displayName: "Antigravity",
+                command: customPath,
+                args: ["acp"],
+                env: {},
+                authMode: "external",
+            });
+        });
+
+        fireEvent.click(
+            screen.getAllByRole("button", { name: "Add runtime" }).at(-1)!,
+        );
+        await waitFor(() => {
+            expect(apiMocks.aiCreateCustomRuntime).toHaveBeenCalledWith({
+                displayName: "Antigravity",
+                command: customPath,
+                args: ["acp"],
+                env: {},
+                authMode: "external",
+            });
+        });
+    });
+
+    it("clears previous verification results when opening the Antigravity preset and restores the empty flow on cancel", async () => {
+        apiMocks.aiVerifyCustomRuntime.mockResolvedValueOnce({
+            state: "missing",
+            command: "missing-acp",
+            executablePath: null,
+            message: "Executable missing-acp was not found.",
+        });
+
+        renderComponent(<AIProvidersSettings />);
+
+        expect(await screen.findByText("Custom ACP runtimes")).toBeInTheDocument();
+        fireEvent.click(screen.getByRole("button", { name: "Add runtime" }));
+        fireEvent.change(screen.getByLabelText("Runtime name"), {
+            target: { value: "Missing runtime" },
+        });
+        fireEvent.change(screen.getByLabelText("Command"), {
+            target: { value: "missing-acp" },
+        });
+        fireEvent.click(
+            screen.getByRole("button", { name: "Verify executable" }),
+        );
+        expect(
+            await screen.findByText("Executable missing-acp was not found."),
+        ).toBeInTheDocument();
+
+        fireEvent.click(
+            screen.getByRole("button", { name: "Add Antigravity preset" }),
+        );
+        expect(
+            screen.queryByText("Executable missing-acp was not found."),
+        ).not.toBeInTheDocument();
+        expect(screen.getByLabelText("Runtime name")).toHaveValue(
+            "Antigravity",
+        );
+        expect(screen.getByLabelText("Command")).toHaveValue("agy");
+        expect(screen.getByLabelText("Arguments")).toHaveValue("acp");
+        expect(apiMocks.aiCreateCustomRuntime).not.toHaveBeenCalled();
+
+        fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+        expect(screen.queryByLabelText("Runtime name")).not.toBeInTheDocument();
+        expect(apiMocks.aiCreateCustomRuntime).not.toHaveBeenCalled();
+
+        fireEvent.click(screen.getByRole("button", { name: "Add runtime" }));
+        expect(screen.getByLabelText("Runtime name")).toHaveValue("");
+        expect(screen.getByLabelText("Command")).toHaveValue("");
+        expect(screen.getByLabelText("Arguments")).toHaveValue("");
+        expect(screen.getByLabelText("Environment")).toHaveValue("");
+    });
+
+    it("includes the Antigravity preset in AI Providers settings search", async () => {
+        renderComponent(
+            <AIProvidersSettings
+                searchQuery={createSettingsSearchQuery("Antigravity")}
+            />,
+        );
+
+        expect(
+            await screen.findByRole("button", {
+                name: "Add Antigravity preset",
+            }),
+        ).toBeInTheDocument();
+        expect(screen.getByText("Custom ACP runtimes")).toBeInTheDocument();
+    });
 });
