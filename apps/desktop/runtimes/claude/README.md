@@ -1,7 +1,7 @@
 # Claude runtime
 
 This private installation manifest pins the published Claude ACP adapter to
-`0.119.2`, using its official Claude Agent SDK dependency `0.3.355`. All eight
+`0.120.1`, using its official Claude Agent SDK dependency `0.3.355`. All eight
 SDK native packages are locked to `0.3.355` too. `baseline.json` records the
 complete production graph and published runtime hashes. There is no SDK
 override or local runtime patch; `patches.json` is empty.
@@ -36,7 +36,7 @@ https://github.com/agentclientprotocol/claude-agent-acp/pull/1006, so the runtim
 no longer carries a TaskList patch. The TaskList contracts remain as regression
 coverage for the published implementation.
 
-ACP `0.119.2` supplies Claude Code `2.1.355`. Its model catalog exposes Opus 5.6,
+ACP `0.120.1` supplies Claude Code `2.1.355`. Its model catalog exposes Opus 5.6,
 Sonnet 5.6 and Haiku 5.5 under the official `opus`, `sonnet` and `haiku` aliases.
 NeverWrite's chat selector uses the model options returned by ACP; the native CLI
 resolves these aliases to `claude-opus-5-6`, `claude-sonnet-5-6` and
@@ -81,10 +81,10 @@ The `0.81.2` update keeps the same production dependency graph. Its published
 JavaScript changes the ACP agent, exit-plan handling, and native subagent
 runtime; the runtime baseline records those three new file hashes.
 
-The `0.119.2` baseline comes from published tag commit
-`d3294c4ab1f44374d95a769142dd6f1eea9cfa53`. It includes ACP SDK `2.15.0`,
+The `0.120.1` baseline comes from published tag commit
+`0c7c1c053dfd69ebf7d984efb4c068d5a5090eb8`. It includes ACP SDK `2.16.0`,
 Claude Agent SDK `0.3.355`, the resolved Anthropic SDK peer `1.25.0`, `diff`
-`9.0.0` and `zod` `4.6.7`. It records all 180 published JavaScript modules
+`9.0.0` and `zod` `4.6.7`. It records all 183 published JavaScript modules
 and the complete locked production dependency graph. The security updates to
 `body-parser` `2.4.0` and `fast-uri` `3.1.9` remain locked with their integrity hashes.
 
@@ -459,6 +459,45 @@ published-runtime contracts (6), the mock-provider smoke and
 Sonnet 5.6 (`claude-sonnet-5-6`). Temporary copies of it for `claude-opus-5-6` and
 `claude-haiku-5-5` also passed selection, provider model ID, Read and cancellation.
 Real-account login and packaged-app/platform CI smokes were not run locally.
+
+The `0.119.2` → `0.120.1` update covers two upstream releases
+([upstream changelog](https://github.com/agentclientprotocol/claude-agent-acp/blob/v0.120.1/CHANGELOG.md)).
+`0.120.0` never reached npm; `0.120.1` is the first published version with its
+changes. Those that reach NeverWrite:
+
+- In `bypassPermissions` mode, an `rm` or `rmdir` that Claude Code calls dangerous,
+  such as `rm -rf $DIR/build`, is denied without a permission request. The tool call
+  fails and Claude gets the reason. The user can no longer approve the command in
+  that mode; other modes and the user's own ask rules still ask.
+- A `Monitor` call is titled with the command it watches, and `ScheduleWakeup`,
+  `CronCreate` and `CronDelete` calls say what they schedule or delete. The live
+  Monitor output needs the `terminal_output` capability, which NeverWrite does not
+  advertise.
+- A provider gateway without any compatible Claude model fails `session/new` with
+  the code `-32012` instead of `-32603`, and the message is no longer prefixed with
+  `Internal error:`. NeverWrite does not depend on the code.
+- After a cancellation, a background subagent that Claude had resumed can ask for
+  permissions and use its tools again.
+- `usage_update` also carries `cumulativeUsage`. The backend ignores that field and
+  keeps reading the context size and cost. The `token_usage` updates need a client
+  capability that NeverWrite does not advertise.
+
+Bypass mode is no longer restored when a session is reopened, but NeverWrite does not
+use native resume, load or fork for Claude. Stopping a Monitor and the "Claude is
+working" fix belong to the AIR async tasks, and the remaining fixes to ACP v2.
+
+ACP SDK moves from `2.15.0` to `2.16.0`. Claude Agent SDK and all eight native
+packages stay at `0.3.355`, and no other locked dependency changes. No app code
+changes, SDK overrides or runtime patches are needed. This covers the update notices
+[#598](https://github.com/jsgrrchg/NeverWrite/issues/598) and
+[#600](https://github.com/jsgrrchg/NeverWrite/issues/600).
+
+Local validation of `0.120.1` on Linux x64 (Node `22.23.1`): a clean preparation
+succeeded against the new baseline; preparation/watcher/smoke-harness tests (9),
+published-runtime contracts (6), native-backend tests (397), the mock-provider smoke
+and `npm run electron:ai-runtime:smoke` passed. A local probe of both published tool
+renderers confirmed the new titles. Real-account login and packaged-app/platform CI
+smokes were not run locally.
 
 The push-only authStatus, goal, AIR session-failure and JetBrains file-audit
 extensions remain outside the current client integration. NeverWrite's own
