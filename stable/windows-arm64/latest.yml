@@ -1,8 +1,8 @@
-version: 0.8.17
+version: 0.8.18
 files:
-  - url: https://github.com/jsgrrchg/NeverWrite/releases/download/v0.8.17/NeverWrite_0.8.17_Windows_ARM64_Setup.exe
-    sha512: VELkgU9V0E6ZQ93ccGpeAX+wEFawzesoh2wWcyTwdPxWX33oBluJjy+4v0ruzYUYQDidtWVrqsWU2nDgqmcNKA==
-    size: 471194488
-path: https://github.com/jsgrrchg/NeverWrite/releases/download/v0.8.17/NeverWrite_0.8.17_Windows_ARM64_Setup.exe
-sha512: VELkgU9V0E6ZQ93ccGpeAX+wEFawzesoh2wWcyTwdPxWX33oBluJjy+4v0ruzYUYQDidtWVrqsWU2nDgqmcNKA==
-releaseDate: '2026-12-23T05:27:25.329Z'
+  - url: https://github.com/jsgrrchg/NeverWrite/releases/download/v0.8.18/NeverWrite_0.8.18_Windows_ARM64_Setup.exe
+    sha512: 2SF2G4h/zf0Swi/8niTjq3s5ZTHoneeBulotx9G7cNHCXoDSHwIN7JLt9KAl4r9YkTLVt2QsKzvHHpMECGhHjg==
+    size: 471226366
+path: https://github.com/jsgrrchg/NeverWrite/releases/download/v0.8.18/NeverWrite_0.8.18_Windows_ARM64_Setup.exe
+sha512: 2SF2G4h/zf0Swi/8niTjq3s5ZTHoneeBulotx9G7cNHCXoDSHwIN7JLt9KAl4r9YkTLVt2QsKzvHHpMECGhHjg==
+releaseDate: '2026-12-29T01:19:13.927Z'

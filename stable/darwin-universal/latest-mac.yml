@@ -1,12 +1,12 @@
-version: 0.8.17
+version: 0.8.18
 files:
-  - url: https://github.com/jsgrrchg/NeverWrite/releases/download/v0.8.17/NeverWrite_0.8.17_macOS_Universal.zip
-    sha512: u5SQz8/ezgpJL15mTM4/n7M5qZyx7NOPlmLs9UVKzywb6rFRaxmYpEdNlXq34UlQheSl+54cEY9nM98SjjsG6w==
-    size: 1053161042
-  - url: https://github.com/jsgrrchg/NeverWrite/releases/download/v0.8.17/NeverWrite_0.8.17_macOS_Universal.dmg
-    sha512: aqK9K5fOzj0kcLKf39m++FCnpsOWb8iEDcK1CVoH7glGKFTAApBEEwnZS8fQ16ZMZvKD1vWive/jljZVJEUFVQ==
-    size: 1308321793
-path: https://github.com/jsgrrchg/NeverWrite/releases/download/v0.8.17/NeverWrite_0.8.17_macOS_Universal.zip
-sha512: u5SQz8/ezgpJL15mTM4/n7M5qZyx7NOPlmLs9UVKzywb6rFRaxmYpEdNlXq34UlQheSl+54cEY9nM98SjjsG6w==
-releaseDate: '2026-12-23T06:47:09.742Z'
+  - url: https://github.com/jsgrrchg/NeverWrite/releases/download/v0.8.18/NeverWrite_0.8.18_macOS_Universal.zip
+    sha512: xhfD/rgLudCIVe0gjm7Vfdj00VwUi7ua4HGgU5X0hQgMIhhPa/Phw9XtYra8K9I02eVf6zfX5x/RbY6gp8/gbQ==
+    size: 1053199145
+  - url: https://github.com/jsgrrchg/NeverWrite/releases/download/v0.8.18/NeverWrite_0.8.18_macOS_Universal.dmg
+    sha512: jaKWDEIIVs0a8egu21oZMBZMwZW98IdAXqRjwi96d7+XnfJN9Q8wxT+o0bLx/LZWG5uqylbxl7hBHFW5GnxIgQ==
+    size: 1302194414
+path: https://github.com/jsgrrchg/NeverWrite/releases/download/v0.8.18/NeverWrite_0.8.18_macOS_Universal.zip
+sha512: xhfD/rgLudCIVe0gjm7Vfdj00VwUi7ua4HGgU5X0hQgMIhhPa/Phw9XtYra8K9I02eVf6zfX5x/RbY6gp8/gbQ==
+releaseDate: '2026-12-29T04:22:04.189Z'
 minimumSystemVersion: 22.0.0
