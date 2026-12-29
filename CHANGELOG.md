@@ -36,9 +36,20 @@ refactors, dependency updates, CI changes, and code cleanup do not belong here.
 
 ## [Unreleased]
 
+## [0.8.18] - 2026-12-28
+
 ### Added
 
-- Added an Antigravity preset under **Settings → AI Providers → Custom ACP runtimes** that prefills the local `agy acp` runtime configuration using your installed Antigravity CLI and its external sign-in.
+- Added an Antigravity preset under **Settings → AI Providers → Custom ACP runtimes** that prefills the local `agy acp` runtime configuration using your installed Antigravity CLI and its external sign-in. NeverWrite also finds the CLI in its default install location on Windows. Thanks to @mvanhorn.
+
+### Changed
+
+- Updated the bundled Claude ACP runtime to `0.120.1`. `Monitor` calls are now titled with the command they watch, and wake-up and scheduled task calls say what they schedule or delete.
+- In Claude's bypass permissions mode, `rm` and `rmdir` commands that Claude Code considers dangerous are now denied without a permission request, so they can no longer be approved in that mode. Other modes and your own ask rules still ask.
+
+### Fixed
+
+- Fixed resumed Claude background subagents being unable to use tools or ask for permission after a cancellation.
 
 ## [0.8.17] - 2026-12-23
 
